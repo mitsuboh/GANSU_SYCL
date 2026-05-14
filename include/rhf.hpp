@@ -64,6 +64,7 @@ public:
     void update_fock_matrix() override;
     void reset_convergence() override;
     std::vector<double> compute_Energy_Gradient() override;
+    std::vector<double> compute_Energy_Hessian() override;
 
     real_t get_energy() const override { return energy_; }
     real_t get_total_spin() override { return 0.0; } // always 0 for RHF
@@ -242,8 +243,8 @@ public:
     void get_new_fock_matrix() override {
         if (first_iteration_) { // First iteration: no damping, just store the density matrix and the Fock matrix
             first_iteration_ = false;
-            cudaMemcpy(prev_density_matrix.device_ptr(), hf_.get_density_matrix().device_ptr(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t), cudaMemcpyDeviceToDevice);
-            cudaMemcpy(prev_fock_matrix.device_ptr(),    hf_.get_fock_matrix().device_ptr(),    hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(prev_density_matrix.device_ptr(), hf_.get_density_matrix().device_ptr(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t));
+            cudaMemcpy(prev_fock_matrix.device_ptr(),    hf_.get_fock_matrix().device_ptr(),    hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t));
             return;
         }else{
             if (use_optimized_) { // Optimized damping factor
@@ -333,8 +334,8 @@ public:
 
         // Copy the previous error matrix and the previous Fock matrix to the new error matrix and the new Fock matrix at most num_prev matrices
         const int store_prev_index = iteration_ % num_prev_; // Overwrite the previous matrices cyclically
-        cudaMemcpy(&prev_error_matrices.device_ptr()[store_prev_index * num_basis_ * num_basis_], error_matrix.device_ptr(), num_basis_ * num_basis_ * sizeof(real_t), cudaMemcpyDeviceToDevice);
-        cudaMemcpy(&prev_fock_matrices.device_ptr()[store_prev_index * num_basis_ * num_basis_], hf_.get_fock_matrix().device_ptr(), num_basis_ * num_basis_ * sizeof(real_t), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(&prev_error_matrices.device_ptr()[store_prev_index * num_basis_ * num_basis_], error_matrix.device_ptr(), num_basis_ * num_basis_ * sizeof(real_t));
+        cudaMemcpy(&prev_fock_matrices.device_ptr()[store_prev_index * num_basis_ * num_basis_], hf_.get_fock_matrix().device_ptr(), num_basis_ * num_basis_ * sizeof(real_t));
 
         // Compute the DIIS coefficients
         const int num_prevs = std::min(iteration_+1, num_prev_);
@@ -377,6 +378,266 @@ private:
     DeviceHostMemory<real_t> prev_error_matrices; ///< Previous error matrices
     DeviceHostMemory<real_t> prev_fock_matrices; ///< Previous Fock matrices
 };
+
+
+/**
+ * @brief Second-Order SCF (SOSCF) convergence method for the restricted HF method
+ * @details Uses DIIS for initial iterations, then switches to second-order orbital optimization
+ *          near convergence for quadratic convergence.
+ * @details Reference: P. Pulay, J. Comput. Chem. 3, 556 (1982)
+ *
+ * Algorithm (SOSCF phase):
+ *   1. Transform Fock matrix to MO basis: F_MO = C^T · F · C
+ *   2. Extract orbital gradient: g[a][i] = F_MO[a+nocc, i]
+ *   3. Compute rotation: θ[a][i] = -g[a][i] / (ε[a+nocc] - ε[i])
+ *   4. Update MO coefficients: C_new = C · (I + Θ)
+ *   5. Re-orthogonalize (modified Gram-Schmidt in S metric)
+ *   6. Build new density matrix and rebuild Fock matrix
+ *
+ * NOTE: This implementation uses host-side loops for clarity.
+ *       Students should optimize the marked sections using cuBLAS/cuSOLVER.
+ */
+class Convergence_RHF_SOSCF : public Convergence_RHF {
+public:
+    /**
+     * @brief Constructor
+     * @param hf RHF object
+     * @param diis_size DIIS history size for the initial phase
+     * @param switch_threshold Energy difference threshold to switch from DIIS to SOSCF
+     */
+    Convergence_RHF_SOSCF(RHF& hf, size_t diis_size = 8, real_t switch_threshold = 1e-4)
+        : Convergence_RHF(hf)
+        , diis_(hf, diis_size)
+        , switch_threshold_(switch_threshold)
+        , using_soscf_(false)
+    {}
+
+    std::string get_algorithm_name() const override { return "SOSCF"; }
+
+    void reset() override {
+        diis_.reset();
+        using_soscf_ = false;
+    }
+
+    void get_new_fock_matrix() override {
+        const int nao = hf_.get_num_basis();
+        const int nocc = hf_.get_num_electrons() / 2;
+        const int nvir = nao - nocc;
+
+        // =======================================================
+        //  Phase 1: Use DIIS until close to convergence
+        // =======================================================
+        if (!using_soscf_) {
+            diis_.get_new_fock_matrix();
+            real_t dE = hf_.get_energy_difference();
+            if (dE < switch_threshold_ && dE > 0) {
+                using_soscf_ = true;
+                if (verbose) std::cout << "  [SOSCF] Switching from DIIS to SOSCF" << std::endl;
+            }
+            return;
+        }
+
+        // =======================================================
+        //  Phase 2: Second-Order SCF (SOSCF)
+        // =======================================================
+
+        // --- Copy matrices to host ---
+        hf_.get_coefficient_matrix().toHost();
+        hf_.get_fock_matrix().toHost();
+        hf_.get_orbital_energies().toHost();
+        hf_.get_overlap_matrix().toHost();
+
+        const real_t* C   = hf_.get_coefficient_matrix().host_ptr();
+        const real_t* F   = hf_.get_fock_matrix().host_ptr();
+        const real_t* eps = hf_.get_orbital_energies().host_ptr();
+        const real_t* S   = hf_.get_overlap_matrix().host_ptr();
+
+        // -----------------------------------------------
+        // Step 1: F_MO = C^T · F · C    (nao × nao)
+        // -----------------------------------------------
+        // TODO: GPU化 — cublasDgemm を2回使用: tmp=F·C, F_MO=C^T·tmp
+        std::vector<real_t> tmp(nao * nao, 0.0);
+        std::vector<real_t> F_MO(nao * nao, 0.0);
+
+        // tmp[μ,q] = Σ_ν F[μ,ν] · C[ν,q]
+        for (int mu = 0; mu < nao; mu++)
+            for (int q = 0; q < nao; q++)
+                for (int nu = 0; nu < nao; nu++)
+                    tmp[mu * nao + q] += F[mu * nao + nu] * C[nu * nao + q];
+
+        // F_MO[p,q] = Σ_μ C[μ,p] · tmp[μ,q]
+        for (int p = 0; p < nao; p++)
+            for (int q = 0; q < nao; q++)
+                for (int mu = 0; mu < nao; mu++)
+                    F_MO[p * nao + q] += C[mu * nao + p] * tmp[mu * nao + q];
+
+        // -----------------------------------------------
+        // Step 2: Orbital gradient g[a][i] = F_MO[a+nocc, i]
+        //   (The off-diagonal vir-occ block of F_MO)
+        //   At convergence, F_MO is diagonal, so g → 0.
+        // -----------------------------------------------
+        double grad_norm = 0.0;
+        for (int a = 0; a < nvir; a++)
+            for (int i = 0; i < nocc; i++) {
+                double g = F_MO[(nocc + a) * nao + i];
+                grad_norm += g * g;
+            }
+        grad_norm = std::sqrt(grad_norm);
+
+        if (verbose)
+            std::cout << "  [SOSCF] Orbital gradient norm = " << grad_norm << std::endl;
+
+        // Fall back to DIIS if the gradient is too large
+        if (grad_norm > 0.5) {
+            if (verbose) std::cout << "  [SOSCF] Gradient too large, falling back to DIIS" << std::endl;
+            diis_.get_new_fock_matrix();
+            return;
+        }
+
+        // -----------------------------------------------
+        // Step 3: Rotation angles (diagonal Hessian approximation)
+        //   θ[a][i] = − F_MO[a+nocc, i] / (ε[a+nocc] − ε[i])
+        //
+        //   This is the Newton step with the approximate orbital Hessian:
+        //     H[ai,ai] ≈ ε_a − ε_i    (diagonal approximation)
+        // -----------------------------------------------
+        // TODO: GPU化 — デバイスカーネルで並列計算
+        std::vector<real_t> theta(nvir * nocc, 0.0);
+        for (int a = 0; a < nvir; a++)
+            for (int i = 0; i < nocc; i++) {
+                real_t denom = eps[nocc + a] - eps[i];
+                if (std::abs(denom) < 1e-12) denom = 1e-12;
+                theta[a * nocc + i] = -F_MO[(nocc + a) * nao + i] / denom;
+            }
+
+        // -----------------------------------------------
+        // Step 4: Rotate MO coefficients  C_new = C · (I + Θ)
+        //   occupied:  C_new[μ,i]      = C[μ,i]      + Σ_a θ[a,i] · C[μ, a+nocc]
+        //   virtual:   C_new[μ,a+nocc] = C[μ,a+nocc] − Σ_i θ[a,i] · C[μ, i]
+        // -----------------------------------------------
+        // TODO: GPU化 — cublasDgemm で一括計算
+        //   C_occ_new = C_occ + C_vir · Θ
+        //   C_vir_new = C_vir − C_occ · Θ^T
+        std::vector<real_t> C_new(nao * nao);
+        std::copy(C, C + nao * nao, C_new.begin());
+
+        for (int mu = 0; mu < nao; mu++)
+            for (int i = 0; i < nocc; i++)
+                for (int a = 0; a < nvir; a++)
+                    C_new[mu * nao + i] += theta[a * nocc + i] * C[mu * nao + (nocc + a)];
+
+        for (int mu = 0; mu < nao; mu++)
+            for (int a = 0; a < nvir; a++)
+                for (int i = 0; i < nocc; i++)
+                    C_new[mu * nao + (nocc + a)] -= theta[a * nocc + i] * C[mu * nao + i];
+
+        // -----------------------------------------------
+        // Step 5: Re-orthogonalize occupied orbitals
+        //   Modified Gram-Schmidt in the overlap (S) metric:
+        //     <i|j>_S = C[:,i]^T · S · C[:,j] = δ_{ij}
+        // -----------------------------------------------
+        // TODO: GPU化 — cublasDgemm で S·C を先に計算し、
+        //   cublasDdot でオーバーラップ計算、cublasDaxpy で射影除去
+        for (int i = 0; i < nocc; i++) {
+            // Project out components of orbitals 0..i-1
+            for (int j = 0; j < i; j++) {
+                double overlap = 0.0;
+                for (int mu = 0; mu < nao; mu++)
+                    for (int nu = 0; nu < nao; nu++)
+                        overlap += C_new[mu * nao + i] * S[mu * nao + nu] * C_new[nu * nao + j];
+                for (int mu = 0; mu < nao; mu++)
+                    C_new[mu * nao + i] -= overlap * C_new[mu * nao + j];
+            }
+            // Normalize
+            double norm = 0.0;
+            for (int mu = 0; mu < nao; mu++)
+                for (int nu = 0; nu < nao; nu++)
+                    norm += C_new[mu * nao + i] * S[mu * nao + nu] * C_new[nu * nao + i];
+            norm = std::sqrt(norm);
+            for (int mu = 0; mu < nao; mu++)
+                C_new[mu * nao + i] /= norm;
+        }
+
+        // -----------------------------------------------
+        // Step 6: Build new density matrix  D = 2 · C_occ · C_occ^T
+        // -----------------------------------------------
+        // TODO: GPU化 — cublasDsyrk: D = 2·C_occ·C_occ^T
+        std::vector<real_t> D_new(nao * nao, 0.0);
+        for (int mu = 0; mu < nao; mu++)
+            for (int nu = 0; nu < nao; nu++)
+                for (int i = 0; i < nocc; i++)
+                    D_new[mu * nao + nu] += 2.0 * C_new[mu * nao + i] * C_new[nu * nao + i];
+
+        // -----------------------------------------------
+        // Step 7: Upload C and D to device, then rebuild Fock matrix
+        // -----------------------------------------------
+        cudaMemcpy(hf_.get_coefficient_matrix().device_ptr(), C_new.data(),
+                   nao * nao * sizeof(real_t));
+        cudaMemcpy(hf_.get_density_matrix().device_ptr(), D_new.data(),
+                   nao * nao * sizeof(real_t));
+
+        // Rebuild F from the SOSCF-improved density
+        hf_.compute_fock_matrix();
+    }
+
+private:
+    Convergence_RHF_DIIS diis_;   ///< DIIS for initial phase
+    real_t switch_threshold_;      ///< Energy difference threshold for DIIS→SOSCF switch
+    bool using_soscf_;             ///< true after switching to SOSCF
+};
+
+
+/**
+ * @brief ADIIS/EDIIS convergence methods for the restricted HF method
+ * @details Three modes:
+ *   - ADIIS: Augmented DIIS only (JCP 132, 054109 (2010))
+ *   - EDIIS: Energy DIIS only (JCP 116, 8255 (2002))
+ *   - AEDIIS: Automatic EDIIS→ADIIS→DIIS switching based on error norm
+ */
+enum class ADIISMode { ADIIS, EDIIS, AEDIIS };
+
+class Convergence_RHF_ADIIS : public Convergence_RHF {
+public:
+    Convergence_RHF_ADIIS(RHF& hf, ADIISMode mode, const int num_prev = 8)
+        : Convergence_RHF(hf),
+          mode_(mode),
+          num_prev_(num_prev),
+          num_basis_(hf.get_num_basis()),
+          iteration_(0),
+          error_matrix(hf.get_num_basis(), hf.get_num_basis()),
+          prev_error_matrices(num_prev * hf.get_num_basis() * hf.get_num_basis()),
+          prev_fock_matrices(num_prev * hf.get_num_basis() * hf.get_num_basis()),
+          prev_density_matrices(num_prev * hf.get_num_basis() * hf.get_num_basis()),
+          prev_energies(num_prev, 0.0) {}
+
+    ~Convergence_RHF_ADIIS() = default;
+    Convergence_RHF_ADIIS(const Convergence_RHF_ADIIS&) = delete;
+
+    void get_new_fock_matrix() override;
+    std::string get_algorithm_name() const override {
+        const char* name = (mode_ == ADIISMode::ADIIS) ? "ADIIS" :
+                           (mode_ == ADIISMode::EDIIS) ? "EDIIS" : "AEDIIS";
+        return std::string(name) + " (size=" + std::to_string(num_prev_) + ")";
+    }
+    void reset() override { iteration_ = 0; }
+
+private:
+    std::vector<real_t> solve_adiis_coefficients(int n, const std::vector<real_t>& df_matrix, int newest) const;
+    std::vector<real_t> solve_ediis_coefficients(int n, const std::vector<real_t>& energies,
+                                                  const std::vector<real_t>& df_matrix) const;
+
+    const ADIISMode mode_;
+    int iteration_;
+    const int num_prev_;
+    const int num_basis_;
+
+    DeviceHostMatrix<real_t> error_matrix;
+    DeviceHostMemory<real_t> prev_error_matrices;
+    DeviceHostMemory<real_t> prev_fock_matrices;
+    DeviceHostMemory<real_t> prev_density_matrices;
+    std::vector<real_t> prev_energies;
+};
+
 
 /**
  * @brief InitialGuess_RHF class for the restricted HF method
@@ -474,7 +735,7 @@ public:
             density_matrix[i] = density_matrix_a_[i] + density_matrix_b_[i];
         }
 
-        cudaMemcpy(hf_.get_density_matrix().device_ptr(), density_matrix.get(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(hf_.get_density_matrix().device_ptr(), density_matrix.get(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t));
         hf_.compute_fock_matrix(); // compute the Fock matrix from the density matrix
 
     }
@@ -570,7 +831,7 @@ public:
         }
         
 
-        cudaMemcpy(hf_.get_density_matrix().device_ptr(), density_matrix.get(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(hf_.get_density_matrix().device_ptr(), density_matrix.get(), hf_.get_num_basis() * hf_.get_num_basis() * sizeof(real_t));
         hf_.compute_fock_matrix(); // compute the Fock matrix from the density matrix
 
         // Since the above Fock matrix is not correct (the density matrix is not correct), the coefficient matrix is computed from the Fock matrix
@@ -584,6 +845,19 @@ private:
 };
 
 
+
+
+/**
+ * @brief MINAO (Minimal ANO) initial guess for RHF
+ * @details Projects atomic ground-state occupations in ANO-RCC-MB basis onto the calculation basis.
+ *          Faster than SAD (no atomic HF needed), better than core Hamiltonian.
+ */
+class InitialGuess_RHF_MINAO : public InitialGuess_RHF {
+public:
+    InitialGuess_RHF_MINAO(RHF& hf) : InitialGuess_RHF(hf) {}
+    ~InitialGuess_RHF_MINAO() = default;
+    void guess() override;
+};
 
 
 /**
@@ -601,11 +875,20 @@ public:
     ~ERI_Stored_RHF() = default; ///< destructor
 
     real_t compute_mp2_energy() override;
+    void compute_mp2_effective_densities(real_t* d_P_eff, real_t* d_W_eff, real_t* d_Gamma_eff, real_t* d_P_2el) override;
     real_t compute_mp3_energy() override;
     real_t compute_mp4_energy() override;
+    real_t compute_cc2_energy() override;
     real_t compute_ccsd_energy() override;
     real_t compute_ccsd_t_energy() override;
+    void compute_ccsd_density() override;
     real_t compute_fci_energy() override;
+    void compute_cis(int n_states) override;
+    void compute_adc2(int n_states) override;
+    void compute_adc2x(int n_states) override;
+    void compute_eom_mp2(int n_states) override;
+    void compute_eom_cc2(int n_states) override;
+    void compute_eom_ccsd(int n_states) override;
 
     /// Set CCSD algorithm: 0=spatial-optimized (default), 1=spatial-naive, 2=spin-orbital
     void set_ccsd_algorithm(int algo) { ccsd_algorithm_ = algo; }
@@ -656,6 +939,18 @@ public:
     ~ERI_RI_RHF() = default; ///< destructor
 
     real_t compute_mp2_energy() override;
+    real_t compute_mp3_energy() override;
+    real_t compute_mp4_energy() override;
+    real_t compute_cc2_energy() override;
+    real_t compute_ccsd_energy() override;
+    real_t compute_ccsd_t_energy() override;
+    real_t compute_fci_energy() override;
+    void compute_cis(int n_states) override;
+    void compute_adc2(int n_states) override;
+    void compute_adc2x(int n_states) override;
+    void compute_eom_mp2(int n_states) override;
+    void compute_eom_cc2(int n_states) override;
+    void compute_eom_ccsd(int n_states) override;
 
     void compute_fock_matrix() override {
         const DeviceHostMatrix<real_t>& density_matrix = rhf_.get_density_matrix();
@@ -664,7 +959,6 @@ public:
         DeviceHostMatrix<real_t>& fock_matrix = rhf_.get_fock_matrix();
         const int verbose = rhf_.get_verbose();
 
-        //if (false) {
         if (rhf_.get_hasMatrixC()) {
             gpu::computeFockMatrix_RI_RHF_with_coefficient_matrix(
                 coefficient_matrix.device_ptr(),
@@ -730,6 +1024,21 @@ public:
     ERI_Direct_RHF(const ERI_Direct_RHF&) = delete; ///< copy constructor is deleted
     ~ERI_Direct_RHF() = default; ///< destructor
 
+    // Post-HF methods (uses lazy AO ERI reconstruction + build_mo_eri)
+    real_t compute_mp2_energy() override;
+    real_t compute_mp3_energy() override;
+    real_t compute_mp4_energy() override;
+    real_t compute_cc2_energy() override;
+    real_t compute_ccsd_energy() override;
+    real_t compute_ccsd_t_energy() override;
+    real_t compute_fci_energy() override;
+    void compute_cis(int n_states) override;
+    void compute_adc2(int n_states) override;
+    void compute_adc2x(int n_states) override;
+    void compute_eom_mp2(int n_states) override;
+    void compute_eom_cc2(int n_states) override;
+    void compute_eom_ccsd(int n_states) override;
+
     void compute_fock_matrix() override {
         const DeviceHostMatrix<real_t>& density_matrix = rhf_.get_density_matrix();
         const DeviceHostMatrix<real_t>& core_hamiltonian_matrix = rhf_.get_core_hamiltonian_matrix();
@@ -742,25 +1051,18 @@ public:
         const real_t schwarz_screening_threshold = rhf_.get_schwarz_screening_threshold();
         const int verbose = rhf_.get_verbose();
 
-        //gpu::computeFockMatrix_Direct_RHF(
-        //    density_matrix.device_ptr(),
-        //    core_hamiltonian_matrix.device_ptr(),
-        //    shell_type_infos, 
-        //    shell_pair_type_infos,
-        //    primitive_shells.device_ptr(), 
-        //    primitive_shell_pair_indices.device_ptr(),
-        //    cgto_normalization_factors.device_ptr(), 
-        //    boys_grid.device_ptr(), 
-        //    schwarz_upper_bound_factors.device_ptr(),
-        //    schwarz_screening_threshold,
-        //    fock_matrix.device_ptr(),
-        //    num_basis_,
-        //    global_counters_,
-        //    min_skipped_columns_,
-        //    fock_matrix_replicas_,
-        //    num_fock_replicas_,
-        //    verbose
-        //);
+        // === CPU path: use the cached 4D ERI tensor built in precomputation()
+        // and the stored-ERI Fock construction (which has a CPU implementation).
+        if (!gpu::gpu_available()) {
+            gpu::computeFockMatrix_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                get_eri_matrix_device(),
+                fock_matrix.device_ptr(),
+                num_basis_);
+            return;
+        }
+
         gpu::computeFockMatrix_Direct_RHF(
             density_matrix.device_ptr(),
             density_matrix_diff_.device_ptr(),
@@ -806,9 +1108,23 @@ protected:
 
 class ERI_Hash_RHF : public ERI_Hash {
 public:
-    ERI_Hash_RHF(RHF& rhf): ERI_Hash(rhf), rhf_(rhf) {} ///< Constructor
-    ERI_Hash_RHF(const ERI_Hash_RHF&) = delete; ///< copy constructor is deleted
-    ~ERI_Hash_RHF() = default; ///< destructor
+    ERI_Hash_RHF(RHF& rhf): ERI_Hash(rhf), rhf_(rhf) {}
+    ERI_Hash_RHF(const ERI_Hash_RHF&) = delete;
+    ~ERI_Hash_RHF() = default;
+
+    real_t compute_mp2_energy() override;
+    real_t compute_mp3_energy() override;
+    real_t compute_mp4_energy() override;
+    real_t compute_cc2_energy() override;
+    real_t compute_ccsd_energy() override;
+    real_t compute_ccsd_t_energy() override;
+    real_t compute_fci_energy() override;
+    void compute_cis(int n_states) override;
+    void compute_adc2(int n_states) override;
+    void compute_adc2x(int n_states) override;
+    void compute_eom_mp2(int n_states) override;
+    void compute_eom_cc2(int n_states) override;
+    void compute_eom_ccsd(int n_states) override;
 
     void compute_fock_matrix() override {
         const DeviceHostMatrix<real_t>& density_matrix = rhf_.get_density_matrix();
@@ -816,14 +1132,38 @@ public:
         DeviceHostMatrix<real_t>& fock_matrix = rhf_.get_fock_matrix();
         const int verbose = rhf_.get_verbose();
 
-        gpu::computeFockMatrix_Hash_RHF(
-            density_matrix.device_ptr(),
-            core_hamiltonian_matrix.device_ptr(),
-            // Hash memoryへのポインタ
-            fock_matrix.device_ptr(),
-            num_basis_,
-            verbose
-        );
+        // === CPU path: use the cached 4D ERI tensor built in precomputation().
+        if (!gpu::gpu_available()) {
+            gpu::computeFockMatrix_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                d_eri_cpu_tensor_,
+                fock_matrix.device_ptr(),
+                num_basis_);
+            return;
+        }
+
+        if (hash_fock_method_ == HashFockMethod::Compact) {
+            gpu::computeFockMatrix_Hash_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                d_coo_keys_, d_coo_values_, num_entries_,
+                fock_matrix.device_ptr(), num_basis_, verbose);
+        } else if (hash_fock_method_ == HashFockMethod::Indexed) {
+            gpu::computeFockMatrix_Hash_Indexed_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                d_hash_keys_, d_hash_values_,
+                d_nonzero_indices_, num_nonzero_,
+                fock_matrix.device_ptr(), num_basis_, verbose);
+        } else {
+            gpu::computeFockMatrix_Hash_FullScan_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                d_hash_keys_, d_hash_values_,
+                hash_capacity_mask_ + 1,
+                fock_matrix.device_ptr(), num_basis_, verbose);
+        }
 
         if(verbose){
             // copy the fock matrix to the host memory
@@ -847,14 +1187,17 @@ protected:
 
 class ERI_RI_Direct_RHF : public ERI_RI_Direct {
 public:
-    ERI_RI_Direct_RHF(RHF& rhf, const Molecular& auxiliary_molecular): ERI_RI_Direct(rhf, auxiliary_molecular), rhf_(rhf), coefficient_matrix_prev(rhf.get_num_basis() * rhf.get_num_basis())  {
-        cudaMemset(coefficient_matrix_prev.device_ptr(), 0.0, sizeof(real_t) * coefficient_matrix_prev.size());
-
+    ERI_RI_Direct_RHF(RHF& rhf, const Molecular& auxiliary_molecular)
+        : ERI_RI_Direct(rhf, auxiliary_molecular), rhf_(rhf),
+          coefficient_matrix_prev(rhf.get_num_basis() * rhf.get_num_basis()) {
+        cudaMemset(coefficient_matrix_prev.device_ptr(), 0, sizeof(real_t) * coefficient_matrix_prev.size());
         cudaMallocHost((void**)&h_Z_tensor, sizeof(real_t) * (rhf_.get_num_electrons() / 2) * num_basis_ * num_auxiliary_basis_);
-        memset(h_Z_tensor, 0.0, sizeof(real_t) * (rhf_.get_num_electrons() / 2) * num_basis_ * num_auxiliary_basis_);
-    } ///< Constructor
-    ERI_RI_Direct_RHF(const ERI_RI_Direct_RHF&) = delete; ///< copy constructor is deleted
-    ~ERI_RI_Direct_RHF() = default; ///< destructor
+        memset(h_Z_tensor, 0, sizeof(real_t) * (rhf_.get_num_electrons() / 2) * num_basis_ * num_auxiliary_basis_);
+    }
+    ERI_RI_Direct_RHF(const ERI_RI_Direct_RHF&) = delete;
+    ~ERI_RI_Direct_RHF() { if(h_Z_tensor) cudaFreeHost(h_Z_tensor); }
+
+    real_t compute_mp2_energy() override;
 
     void compute_fock_matrix() override {
         const DeviceHostMatrix<real_t>& density_matrix = rhf_.get_density_matrix();
@@ -866,108 +1209,197 @@ public:
         DeviceHostMatrix<real_t>& fock_matrix = rhf_.get_fock_matrix();
         const real_t schwarz_screening_threshold = rhf_.get_schwarz_screening_threshold();
         const int verbose = rhf_.get_verbose();
-
         const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
-
         const DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
-
         const int num_electrons = rhf_.get_num_electrons();
 
+        // === CPU path: reuse the RI_RHF coefficient-matrix Fock builder
+        // using the cached intermediate_matrix_B_cpu_ built during precomputation().
+        if (!gpu::gpu_available()) {
+            const int num_occ = num_electrons / 2;
+            // Scratch buffers (host, calloc'd).
+            real_t* d_J = nullptr;
+            real_t* d_K = nullptr;
+            real_t* d_W = nullptr;
+            real_t* d_X = nullptr;
+            real_t* d_X_packed = nullptr;
+            const size_t nao2 = (size_t)num_basis_ * num_basis_;
+            tracked_cudaMalloc(&d_J, nao2 * sizeof(real_t));
+            tracked_cudaMalloc(&d_K, nao2 * sizeof(real_t));
+            tracked_cudaMalloc(&d_W, (size_t)num_auxiliary_basis_ * sizeof(real_t));
+            tracked_cudaMalloc(&d_X, (size_t)num_auxiliary_basis_ * num_basis_ * num_occ * sizeof(real_t));
+            tracked_cudaMalloc(&d_X_packed, (size_t)num_auxiliary_basis_ * num_basis_ * num_occ * sizeof(real_t));
+
+            gpu::computeFockMatrix_RI_RHF_with_coefficient_matrix(
+                coefficient_matrix.device_ptr(),
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                intermediate_matrix_B_cpu_.device_ptr(),
+                fock_matrix.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_occ,
+                d_J, d_K, d_W, d_X, d_X_packed);
+
+            tracked_cudaFree(d_J);
+            tracked_cudaFree(d_K);
+            tracked_cudaFree(d_W);
+            tracked_cudaFree(d_X);
+            tracked_cudaFree(d_X_packed);
+            return;
+        }
 
         if(rhf_.get_hasMatrixC() == false){
-        gpu::computeInitialFockMatrix_RI_Direct_RHF(
-            density_matrix.device_ptr(),
-            coefficient_matrix.device_ptr(),
-            two_center_eris_inverse.device_ptr(),
-            core_hamiltonian_matrix.device_ptr(),
-            fock_matrix.device_ptr(),
-            shell_type_infos,
-            shell_pair_type_infos,
-            primitive_shells.host_ptr(),
-            primitive_shells.device_ptr(),
-            cgto_normalization_factors.device_ptr(),
-            auxiliary_shell_type_infos_,
-            auxiliary_primitive_shells_.device_ptr(),
-            auxiliary_cgto_normalization_factors_.device_ptr(),
-            primitive_shell_pair_indices.device_ptr(),
-            primitive_shell_pair_indices_for_SAD_K_computation.host_ptr(),
-            primitive_shell_pair_indices_for_SAD_K_computation.device_ptr(),
-            num_basis_,
-            num_auxiliary_basis_,
-            num_electrons,
-            primitive_shells.size(),
-            boys_grid.device_ptr(),
-            rhf_.get_schwarz_screening_threshold(),
-            schwarz_upper_bound_factors.device_ptr(),
-            auxiliary_schwarz_upper_bound_factors.device_ptr(),
-            verbose,
-            two_center_eris.device_ptr()
-        );
-
-
-        }else{
-            gpu::computeFockMatrix_RI_Direct_RHF(
-                density_matrix.device_ptr(),
-                coefficient_matrix.device_ptr(),
+            gpu::computeInitialFockMatrix_RI_Direct_RHF(
+                density_matrix.device_ptr(), coefficient_matrix.device_ptr(),
                 two_center_eris_inverse.device_ptr(),
-                two_center_eris.device_ptr(),
-                core_hamiltonian_matrix.device_ptr(),
-                fock_matrix.device_ptr(),
-                coefficient_matrix_prev.device_ptr(),
-                h_Z_tensor,
-                shell_type_infos,
-                shell_pair_type_infos,
-                primitive_shells.host_ptr(),
-                primitive_shells.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(), fock_matrix.device_ptr(),
+                shell_type_infos, shell_pair_type_infos,
+                primitive_shells.host_ptr(), primitive_shells.device_ptr(),
                 cgto_normalization_factors.device_ptr(),
-                auxiliary_shell_type_infos_,
-                auxiliary_primitive_shells_.device_ptr(),
+                auxiliary_shell_type_infos_, auxiliary_primitive_shells_.device_ptr(),
                 auxiliary_cgto_normalization_factors_.device_ptr(),
                 primitive_shell_pair_indices.device_ptr(),
-                num_basis_,
-                num_auxiliary_basis_,
-                num_electrons,
-                primitive_shells.size(),
-                boys_grid.device_ptr(),
-                rhf_.get_schwarz_screening_threshold(),
+                primitive_shell_pair_indices_for_SAD_K_computation.host_ptr(),
+                primitive_shell_pair_indices_for_SAD_K_computation.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_electrons, primitive_shells.size(),
+                boys_grid.device_ptr(), schwarz_screening_threshold,
                 schwarz_upper_bound_factors.device_ptr(),
                 auxiliary_schwarz_upper_bound_factors.device_ptr(),
-                verbose
-            );
+                verbose, two_center_eris.device_ptr());
+        } else {
+            gpu::computeFockMatrix_RI_Direct_RHF(
+                density_matrix.device_ptr(), coefficient_matrix.device_ptr(),
+                two_center_eris_inverse.device_ptr(), two_center_eris.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(), fock_matrix.device_ptr(),
+                coefficient_matrix_prev.device_ptr(), h_Z_tensor,
+                shell_type_infos, shell_pair_type_infos,
+                primitive_shells.host_ptr(), primitive_shells.device_ptr(),
+                cgto_normalization_factors.device_ptr(),
+                auxiliary_shell_type_infos_, auxiliary_primitive_shells_.device_ptr(),
+                auxiliary_cgto_normalization_factors_.device_ptr(),
+                primitive_shell_pair_indices.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_electrons, primitive_shells.size(),
+                boys_grid.device_ptr(), schwarz_screening_threshold,
+                schwarz_upper_bound_factors.device_ptr(),
+                auxiliary_schwarz_upper_bound_factors.device_ptr(),
+                verbose);
         }
-
-
-        { // nan check
-            fock_matrix.toHost();
-            for(size_t i=0; i<num_basis_; i++){
-                for(size_t j=0; j<num_basis_; j++){
-                    if(std::isnan(fock_matrix(i, j))){
-                        THROW_EXCEPTION("Fock matrix contains NaN at (" + std::to_string(i) + ", " + std::to_string(j) + ")");
-                    }
-                }
-            }
-        }
-        if(verbose){
-            // copy the fock matrix to the host memory
-            fock_matrix.toHost();
-            std::cout << "Fock matrix:" << std::endl;
-            for(size_t i=0; i<num_basis_; i++){
-                for(size_t j=0; j<num_basis_; j++){
-                    std::cout << fock_matrix(i, j) << " ";
-                }
-                std::cout << std::endl;
-            }
-        }
-
     }
 
 protected:
-    RHF& rhf_; ///< RHF
-
+    RHF& rhf_;
     DeviceHostMemory<real_t> coefficient_matrix_prev;
-    real_t* h_Z_tensor;
+    real_t* h_Z_tensor = nullptr;
 };
 
+
+/// Semi-Direct RI: computes 3-center ERIs each iteration into temporary B matrix,
+/// then J/K entirely via BLAS.  Faster than Direct RI but uses O(naux×nao²) peak memory.
+class ERI_RI_SemiDirect_RHF : public ERI_RI_Direct {
+public:
+    ERI_RI_SemiDirect_RHF(RHF& rhf, const Molecular& auxiliary_molecular)
+        : ERI_RI_Direct(rhf, auxiliary_molecular), rhf_(rhf) {}
+    ERI_RI_SemiDirect_RHF(const ERI_RI_SemiDirect_RHF&) = delete;
+    ~ERI_RI_SemiDirect_RHF() = default;
+
+    std::string get_algorithm_name() override { return "Semi-Direct-RI"; }
+
+    real_t compute_mp2_energy() override;
+
+    void compute_fock_matrix() override {
+        const DeviceHostMatrix<real_t>& density_matrix = rhf_.get_density_matrix();
+        const DeviceHostMatrix<real_t>& core_hamiltonian_matrix = rhf_.get_core_hamiltonian_matrix();
+        const std::vector<ShellTypeInfo>& shell_type_infos = hf_.get_shell_type_infos();
+        const DeviceHostMemory<PrimitiveShell>& primitive_shells = hf_.get_primitive_shells();
+        const DeviceHostMemory<real_t>& cgto_normalization_factors = hf_.get_cgto_normalization_factors();
+        const DeviceHostMemory<real_t>& boys_grid = hf_.get_boys_grid();
+        DeviceHostMatrix<real_t>& fock_matrix = rhf_.get_fock_matrix();
+        const int verbose = rhf_.get_verbose();
+        const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
+        const DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
+        const int num_occ = rhf_.get_num_electrons() / 2;
+
+        // === CPU path: use the cached B matrix (same approach as ERI_RI_Direct_RHF)
+        if (!gpu::gpu_available()) {
+            const size_t nao2 = (size_t)num_basis_ * num_basis_;
+            real_t* d_J = nullptr;
+            real_t* d_K = nullptr;
+            real_t* d_W = nullptr;
+            real_t* d_X = nullptr;
+            real_t* d_X_packed = nullptr;
+            tracked_cudaMalloc(&d_J, nao2 * sizeof(real_t));
+            tracked_cudaMalloc(&d_K, nao2 * sizeof(real_t));
+            tracked_cudaMalloc(&d_W, (size_t)num_auxiliary_basis_ * sizeof(real_t));
+            tracked_cudaMalloc(&d_X, (size_t)num_auxiliary_basis_ * num_basis_ * num_occ * sizeof(real_t));
+            tracked_cudaMalloc(&d_X_packed, (size_t)num_auxiliary_basis_ * num_basis_ * num_occ * sizeof(real_t));
+
+            gpu::computeFockMatrix_RI_RHF_with_coefficient_matrix(
+                coefficient_matrix.device_ptr(),
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                intermediate_matrix_B_cpu_.device_ptr(),
+                fock_matrix.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_occ,
+                d_J, d_K, d_W, d_X, d_X_packed);
+
+            tracked_cudaFree(d_J);
+            tracked_cudaFree(d_K);
+            tracked_cudaFree(d_W);
+            tracked_cudaFree(d_X);
+            tracked_cudaFree(d_X_packed);
+            return;
+        }
+
+        gpu::computeFockMatrix_RI_Direct_v2(
+            density_matrix.device_ptr(), coefficient_matrix.device_ptr(),
+            two_center_eris.device_ptr(), two_center_eris_inverse.device_ptr(),
+            core_hamiltonian_matrix.device_ptr(), fock_matrix.device_ptr(),
+            shell_type_infos, shell_pair_type_infos,
+            primitive_shells.device_ptr(), cgto_normalization_factors.device_ptr(),
+            auxiliary_shell_type_infos_, auxiliary_primitive_shells_.device_ptr(),
+            auxiliary_cgto_normalization_factors_.device_ptr(),
+            primitive_shell_pair_indices.device_ptr(),
+            num_basis_, num_auxiliary_basis_, num_occ,
+            boys_grid.device_ptr(), rhf_.get_schwarz_screening_threshold(),
+            schwarz_upper_bound_factors.device_ptr(),
+            auxiliary_schwarz_upper_bound_factors.device_ptr(),
+            verbose);
+    }
+
+protected:
+    RHF& rhf_;
+};
+
+
+/// Hash RI: stores 3-center ERIs in a Hash table (like Hash ERI for 4-center).
+/// Each SCF iteration: Hash 3c → dense B → J/K via BLAS.
+/// Combines Hash ERI's reuse advantage with RI's O(naux×nao²) scaling.
+class ERI_RI_Hash_RHF : public ERI_RI_Direct {
+public:
+    ERI_RI_Hash_RHF(RHF& rhf, const Molecular& auxiliary_molecular)
+        : ERI_RI_Direct(rhf, auxiliary_molecular), rhf_(rhf),
+          d_3c_coo_keys_(nullptr), d_3c_coo_values_(nullptr), num_3c_entries_(0) {}
+    ERI_RI_Hash_RHF(const ERI_RI_Hash_RHF&) = delete;
+    ~ERI_RI_Hash_RHF();
+
+    std::string get_algorithm_name() override { return "Hash-RI"; }
+
+    void precomputation() override;  // Compute 2-center + store 3-center in Hash
+    void compute_fock_matrix() override;  // Hash → dense B → J/K
+
+    real_t compute_mp2_energy() override;
+
+    bool supports_post_hf_method(PostHFMethod method) const override {
+        return method == PostHFMethod::None || method == PostHFMethod::MP2;
+    }
+
+protected:
+    RHF& rhf_;
+
+    // 3-center COO storage
+    unsigned long long* d_3c_coo_keys_;
+    real_t* d_3c_coo_values_;
+    size_t num_3c_entries_;
+};
 
 inline void RHF::reset_convergence() { if(convergence_method_) convergence_method_->reset(); }
 

@@ -18,13 +18,17 @@
  */
 
 #include "rhf.hpp"
-
+#include "cphf_solver.hpp"
+#include <cassert>
+#include "ao2mo.cuh"
 
 #include <limits> // numeric_limits<double>::max();
 #include <iomanip> // std::setprecision
+#include <filesystem>
+#include <numeric>
+#include "minao.hpp"
 
 #include "utils.hpp" // THROW_EXCEPTION
-
 namespace gansu{
 
 
@@ -65,6 +69,19 @@ RHF::RHF(const Molecular& molecular, const ParameterManager& parameters) :
         const bool is_include_transform = parameters.get<bool>("diis_include_transform"); // include the transformation matrix in DIIS, default: false
 
         set_convergence_method(std::make_unique<Convergence_RHF_DIIS>(*this, DIIS_size, is_include_transform));
+    }else if(convergence_method == "soscf"){ // Second-Order SCF (DIIS → SOSCF)
+        const size_t DIIS_size = parameters.get<int>("diis_size");
+        const double soscf_start = parameters.get<double>("soscf_start_threshold");
+        set_convergence_method(std::make_unique<Convergence_RHF_SOSCF>(*this, DIIS_size, soscf_start));
+    }else if(convergence_method == "adiis"){
+        const size_t DIIS_size = parameters.get<int>("diis_size");
+        set_convergence_method(std::make_unique<Convergence_RHF_ADIIS>(*this, ADIISMode::ADIIS, DIIS_size));
+    }else if(convergence_method == "ediis"){
+        const size_t DIIS_size = parameters.get<int>("diis_size");
+        set_convergence_method(std::make_unique<Convergence_RHF_ADIIS>(*this, ADIISMode::EDIIS, DIIS_size));
+    }else if(convergence_method == "aediis"){
+        const size_t DIIS_size = parameters.get<int>("diis_size");
+        set_convergence_method(std::make_unique<Convergence_RHF_ADIIS>(*this, ADIISMode::AEDIIS, DIIS_size));
     }else{
         THROW_EXCEPTION("Invalid convergence algorithm name: " + convergence_method);
     }
@@ -87,13 +104,33 @@ RHF::RHF(const Molecular& molecular, const ParameterManager& parameters) :
     }else if(eri_method == "direct"){
         set_eri_method(std::make_unique<ERI_Direct_RHF>(*this));
     }else if(eri_method == "hash"){
-        set_eri_method(std::make_unique<ERI_Hash_RHF>(*this));
+        auto eri_hash = std::make_unique<ERI_Hash_RHF>(*this);
+        if (parameters.contains("hash_fock_method")) {
+            std::string hfm = parameters.get<std::string>("hash_fock_method");
+            if (hfm == "compact") eri_hash->set_hash_fock_method(HashFockMethod::Compact);
+            else if (hfm == "indexed") eri_hash->set_hash_fock_method(HashFockMethod::Indexed);
+            else if (hfm == "fullscan") eri_hash->set_hash_fock_method(HashFockMethod::Fullscan);
+            else THROW_EXCEPTION("Invalid hash_fock_method: " + hfm + ". Use compact, indexed, or fullscan.");
+        }
+        set_eri_method(std::move(eri_hash));
     }else if(eri_method == "direct_ri"){
         const std::string auxiliary_gbsfilename = parameters.get<std::string>("auxiliary_gbsfilename");
         BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
         Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
         std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
         set_eri_method(std::make_unique<ERI_RI_Direct_RHF>(*this, auxiliary_molecular));
+    }else if(eri_method == "semi_direct_ri"){
+        const std::string auxiliary_gbsfilename = parameters.get<std::string>("auxiliary_gbsfilename");
+        BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
+        Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
+        std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
+        set_eri_method(std::make_unique<ERI_RI_SemiDirect_RHF>(*this, auxiliary_molecular));
+    }else if(eri_method == "hash_ri"){
+        const std::string auxiliary_gbsfilename = parameters.get<std::string>("auxiliary_gbsfilename");
+        BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
+        Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
+        std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
+        set_eri_method(std::make_unique<ERI_RI_Hash_RHF>(*this, auxiliary_molecular));
     }else{
         THROW_EXCEPTION("Invalid ERI method name: " + eri_method);
     }
@@ -156,10 +193,28 @@ void RHF::post_process_after_scf() {
         post_hf_energy_ = eri_method_->compute_mp3_energy();
     }else if(post_hf_method == PostHFMethod::MP4){
         post_hf_energy_ = eri_method_->compute_mp4_energy();
+    }else if(post_hf_method == PostHFMethod::CC2){
+        post_hf_energy_ = eri_method_->compute_cc2_energy();
     }else if(post_hf_method == PostHFMethod::CCSD){
         post_hf_energy_ = eri_method_->compute_ccsd_energy();
     }else if(post_hf_method == PostHFMethod::CCSD_T){
         post_hf_energy_ = eri_method_->compute_ccsd_t_energy();
+    }else if(post_hf_method == PostHFMethod::CCSD_DENSITY){
+        // compute_ccsd_density() runs CCSD internally and stores energy via
+        // set_post_hf_energy(); avoid redundant CCSD solve.
+        eri_method_->compute_ccsd_density();
+    }else if(post_hf_method == PostHFMethod::CIS){
+        eri_method_->compute_cis(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::ADC2){
+        eri_method_->compute_adc2(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::ADC2X){
+        eri_method_->compute_adc2x(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::EOM_MP2){
+        eri_method_->compute_eom_mp2(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::EOM_CC2){
+        eri_method_->compute_eom_cc2(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::EOM_CCSD){
+        eri_method_->compute_eom_ccsd(get_n_excited_states());
     }else{
         THROW_EXCEPTION("Invalid post-HF method.");
     }
@@ -194,6 +249,8 @@ void RHF::guess_initial_fock_matrix(const real_t* density_matrix_a, const real_t
             THROW_EXCEPTION("The basis set file is not specified for SAD initial guess method. Please specify the basis set file name by -gbsfilename option.");
         }
         initial_guess = std::make_unique<InitialGuess_RHF_SAD>(*this);
+    }else if(initial_guess_method_ == "minao"){ // MINAO (Minimal ANO) projection
+        initial_guess = std::make_unique<InitialGuess_RHF_MINAO>(*this);
     }else{
         throw std::runtime_error("Invalid initial guess method: " + initial_guess_method_);
     }
@@ -340,12 +397,432 @@ void RHF::export_density_matrix(real_t* density_matrix_a, real_t* density_martix
 
 
 /**
+ * @brief Compute the analytical Hessian (skeleton + CPHF response)
+ */
+std::vector<double> RHF::compute_Energy_Hessian() {
+    PROFILE_FUNCTION();
+
+    int num_atoms_val = static_cast<int>(atoms.size());
+    int ndim = 3 * num_atoms_val;
+
+    atoms.toHost();
+    std::vector<double> orig(3 * num_atoms_val);
+    for (int i = 0; i < num_atoms_val; i++) {
+        orig[3*i]   = atoms[i].coordinate.x;
+        orig[3*i+1] = atoms[i].coordinate.y;
+        orig[3*i+2] = atoms[i].coordinate.z;
+    }
+
+    // --- Skeleton Hessian ---
+    if (verbose) std::cout << "  Computing skeleton Hessian..." << std::endl;
+    auto skel_hessian = gpu::computeSkeletonHessian_RHF(
+        shell_type_infos,
+        shell_pair_type_infos,
+        atoms.device_ptr(),
+        density_matrix.device_ptr(),
+        coefficient_matrix.device_ptr(),
+        orbital_energies.device_ptr(),
+        primitive_shells.device_ptr(),
+        boys_grid.device_ptr(),
+        cgto_normalization_factors.device_ptr(),
+        static_cast<int>(atoms.size()),
+        num_basis,
+        num_electrons,
+        verbose
+    );
+
+    // --- CPHF Response Hessian ---
+    if (verbose) std::cout << "  Computing CPHF response Hessian..." << std::endl;
+
+    const int nao = num_basis;
+    const int nocc = num_electrons / 2;
+    const int nvir = nao - nocc;
+    const int nmo = nao;
+    const int n_pert = ndim;
+
+    // Save converged C, ε, D
+    std::vector<double> h_C(nao * nao), h_eps(nao), h_D(nao * nao);
+    cudaMemcpy(h_C.data(), coefficient_matrix.device_ptr(), nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_eps.data(), orbital_energies.device_ptr(), nao * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_D.data(), density_matrix.device_ptr(), nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+
+    // --- Step 1: Compute h1ao and s1ao via finite difference ---
+    // h1ao[pert] = dF/dR at fixed D, s1ao[pert] = dS/dR
+    if (verbose) std::cout << "  Step 1: Computing Fock/overlap derivatives (finite difference)..." << std::endl;
+
+    std::vector<std::vector<double>> h1ao(n_pert, std::vector<double>(nao * nao));
+    std::vector<std::vector<double>> s1ao(n_pert, std::vector<double>(nao * nao));
+
+    const double h_fd = 1e-4;
+
+    for (int coord = 0; coord < n_pert; coord++) {
+        int aidx = coord / 3;
+        int dir = coord % 3;
+
+        auto get_F_S = [&](double delta) -> std::pair<std::vector<double>, std::vector<double>> {
+            // Set displaced geometry
+            atoms.toHost();
+            for (int i = 0; i < num_atoms_val; i++) {
+                atoms[i].coordinate.x = orig[3 * i];
+                atoms[i].coordinate.y = orig[3 * i + 1];
+                atoms[i].coordinate.z = orig[3 * i + 2];
+            }
+            if (dir == 0) atoms[aidx].coordinate.x += delta;
+            else if (dir == 1) atoms[aidx].coordinate.y += delta;
+            else atoms[aidx].coordinate.z += delta;
+            atoms.toDevice();
+
+            // Update primitive shell coordinates
+            primitive_shells.toHost();
+            for (size_t i = 0; i < primitive_shells.size(); i++) {
+                int ai2 = primitive_shells[i].atom_index;
+                primitive_shells[i].coordinate = atoms.host_ptr()[ai2].coordinate;
+            }
+            primitive_shells.toDevice();
+
+            // Rebuild integrals at displaced geometry
+            compute_core_hamiltonian_matrix();
+            precompute_eri_matrix();
+
+            // Restore density and build Fock at displaced geometry with original D
+            cudaMemcpy(density_matrix.device_ptr(), h_D.data(), nao * nao * sizeof(double), cudaMemcpyHostToDevice);
+            compute_fock_matrix();
+
+            std::vector<double> F(nao * nao), S(nao * nao);
+            cudaMemcpy(F.data(), fock_matrix.device_ptr(), nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+            cudaMemcpy(S.data(), overlap_matrix.device_ptr(), nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+            return {F, S};
+        };
+
+        auto [Fp, Sp] = get_F_S(+h_fd);
+        auto [Fm, Sm] = get_F_S(-h_fd);
+
+        for (int k = 0; k < nao * nao; k++) {
+            h1ao[coord][k] = (Fp[k] - Fm[k]) / (2.0 * h_fd);
+            s1ao[coord][k] = (Sp[k] - Sm[k]) / (2.0 * h_fd);
+        }
+    }
+
+    // Restore original geometry and integrals
+    atoms.toHost();
+    for (int i = 0; i < num_atoms_val; i++) {
+        atoms[i].coordinate.x = orig[3 * i];
+        atoms[i].coordinate.y = orig[3 * i + 1];
+        atoms[i].coordinate.z = orig[3 * i + 2];
+    }
+    atoms.toDevice();
+    primitive_shells.toHost();
+    for (size_t i = 0; i < primitive_shells.size(); i++) {
+        int ai2 = primitive_shells[i].atom_index;
+        primitive_shells[i].coordinate = atoms.host_ptr()[ai2].coordinate;
+    }
+    primitive_shells.toDevice();
+    compute_core_hamiltonian_matrix();
+    precompute_eri_matrix();
+    cudaMemcpy(density_matrix.device_ptr(), h_D.data(), nao * nao * sizeof(double), cudaMemcpyHostToDevice);
+    compute_fock_matrix();
+
+    // --- Step 2: Transform h1ao, s1ao to MO basis and build CPHF RHS ---
+    if (verbose) std::cout << "  Step 2: Building CPHF RHS..." << std::endl;
+
+    // Helper: C^T * M * C  (all nao × nao, on CPU)
+    auto ao2mo_matrix = [&](const std::vector<double>& M_ao) -> std::vector<double> {
+        std::vector<double> temp(nao * nao, 0.0), M_mo(nao * nao, 0.0);
+        // temp = M_ao * C
+        for (int mu = 0; mu < nao; mu++)
+            for (int q = 0; q < nao; q++) {
+                double s = 0.0;
+                for (int nu = 0; nu < nao; nu++)
+                    s += M_ao[mu * nao + nu] * h_C[nu * nao + q];
+                temp[mu * nao + q] = s;
+            }
+        // M_mo = C^T * temp
+        for (int p = 0; p < nao; p++)
+            for (int q = 0; q < nao; q++) {
+                double s = 0.0;
+                for (int mu = 0; mu < nao; mu++)
+                    s += h_C[mu * nao + p] * temp[mu * nao + q];
+                M_mo[p * nao + q] = s;
+            }
+        return M_mo;
+    };
+
+    // Compute s1oo (occ-occ overlap derivative in MO) for each perturbation
+    std::vector<std::vector<double>> s1oo(n_pert);    // nocc × nocc
+    std::vector<std::vector<double>> h1_mo(n_pert);   // nao × nao
+    std::vector<std::vector<double>> s1_mo(n_pert);   // nao × nao
+
+    // CPHF RHS: rhs[pert][i*nvir + a] = -(F^x_MO[a_mo, i] - ε_i * S^x_MO[a_mo, i])
+    std::vector<double> h_rhs(n_pert * nocc * nvir, 0.0);
+
+    for (int pert = 0; pert < n_pert; pert++) {
+        h1_mo[pert] = ao2mo_matrix(h1ao[pert]);
+        s1_mo[pert] = ao2mo_matrix(s1ao[pert]);
+
+        // Extract occ-occ block of s1_mo
+        s1oo[pert].resize(nocc * nocc);
+        for (int i = 0; i < nocc; i++)
+            for (int j = 0; j < nocc; j++)
+                s1oo[pert][i * nocc + j] = s1_mo[pert][i * nao + j];
+
+        // Build RHS (vir-occ block)
+        for (int i = 0; i < nocc; i++) {
+            for (int a = 0; a < nvir; a++) {
+                int a_mo = nocc + a;
+                double F_ai = h1_mo[pert][a_mo * nao + i];
+                double S_ai = s1_mo[pert][a_mo * nao + i];
+                h_rhs[pert * nocc * nvir + i * nvir + a] = -(F_ai - h_eps[i] * S_ai);
+            }
+        }
+    }
+
+    // --- Step 2b: Add occ-occ density response correction to CPHF RHS ---
+    // PySCF's CPHF includes the 2e response from the occ-occ density change
+    // D_oo = -2 C_occ s1oo C_occ^T. We compute G(D_oo) and add its vir-occ
+    // MO projection to the RHS: rhs[ai] -= (C^T G(D_oo) C)[a,i]
+    {
+        real_t* d_Doo = nullptr;
+        real_t* d_Goo = nullptr;
+        tracked_cudaMalloc(&d_Doo, nao * nao * sizeof(real_t));
+        tracked_cudaMalloc(&d_Goo, nao * nao * sizeof(real_t));
+
+        for (int pert = 0; pert < n_pert; pert++) {
+            // D_oo = -2 C_occ s1oo C_occ^T
+            std::vector<double> D_oo(nao * nao, 0.0);
+            for (int mu = 0; mu < nao; mu++)
+                for (int nu = 0; nu < nao; nu++) {
+                    double s = 0.0;
+                    for (int i = 0; i < nocc; i++)
+                        for (int j = 0; j < nocc; j++)
+                            s += h_C[mu * nao + i] * s1oo[pert][i * nocc + j] * h_C[nu * nao + j];
+                    D_oo[mu * nao + nu] = -2.0 * s;
+                }
+
+            // G_oo = JK(D_oo) via ERI-method-native response
+            cudaMemcpy(d_Doo, D_oo.data(), nao * nao * sizeof(double), cudaMemcpyHostToDevice);
+            eri_method_->compute_jk_response(d_Doo, d_Goo, nao);
+            std::vector<double> G_oo(nao * nao);
+            cudaMemcpy(G_oo.data(), d_Goo, nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+
+            // G_oo_mo = C^T G_oo C, then correct RHS
+            std::vector<double> G_oo_mo = ao2mo_matrix(G_oo);
+            for (int i = 0; i < nocc; i++)
+                for (int a = 0; a < nvir; a++) {
+                    int a_mo = nocc + a;
+                    h_rhs[pert * nocc * nvir + i * nvir + a] -= G_oo_mo[a_mo * nao + i];
+                }
+        }
+
+        tracked_cudaFree(d_Doo);
+        tracked_cudaFree(d_Goo);
+    }
+
+    // --- Step 3: AO→MO ERI transform ---
+    if (verbose) std::cout << "  Step 3: AO→MO ERI transform..." << std::endl;
+
+    real_t* d_eri_mo = eri_method_->build_mo_eri(coefficient_matrix.device_ptr(), nao);
+
+    // --- Step 4: Solve CPHF ---
+    if (verbose) std::cout << "  Step 4: Solving CPHF equations..." << std::endl;
+
+    real_t* d_rhs = nullptr;
+    real_t* d_U = nullptr;
+    tracked_cudaMalloc(&d_rhs, n_pert * nocc * nvir * sizeof(real_t));
+    tracked_cudaMalloc(&d_U, n_pert * nocc * nvir * sizeof(real_t));
+    cudaMemcpy(d_rhs, h_rhs.data(), n_pert * nocc * nvir * sizeof(real_t), cudaMemcpyHostToDevice);
+
+    CPHFOperator cphf_op(d_eri_mo, orbital_energies.device_ptr(), nocc, nvir, nmo);
+    solve_cphf(cphf_op, d_rhs, d_U, n_pert);
+
+    // Download CPHF solution
+    std::vector<double> h_U(n_pert * nocc * nvir);
+    cudaMemcpy(h_U.data(), d_U, n_pert * nocc * nvir * sizeof(real_t), cudaMemcpyDeviceToHost);
+
+    // --- Step 5: Build response quantities ---
+    if (verbose) std::cout << "  Step 5: Building response quantities..." << std::endl;
+
+    // For each perturbation y, build:
+    // mo1[p,i]: vir-occ = U (CPHF solution), occ-occ = -½ s1oo
+    // dm1[μ,ν] = Σ_p Σ_i C[μ,p] mo1[p,i] C[ν,i]  (one-sided response density)
+    // dm1e[μ,ν] = Σ_p Σ_i C[μ,p] mo1[p,i] ε_i C[ν,i]  (energy-weighted)
+    // D1 = 2*(dm1 + dm1^T)  (full first-order density, symmetric)
+    // vhf1 = G(D1) via Fock build with zero h_core
+    // mo_e1[i,j] = (C^T (h1ao + vhf1) C)[i,j] + ε_i * mo1_oo[i,j]  (Lagrange multiplier)
+
+    std::vector<std::vector<double>> dm1_all(n_pert, std::vector<double>(nao * nao, 0.0));
+    std::vector<std::vector<double>> dm1e_all(n_pert, std::vector<double>(nao * nao, 0.0));
+    std::vector<std::vector<double>> mo_e1_all(n_pert, std::vector<double>(nocc * nocc, 0.0));
+
+    // Temporary GPU buffers for vhf1 computation
+    real_t* d_D1 = nullptr;
+    real_t* d_vhf1 = nullptr;
+    tracked_cudaMalloc(&d_D1, nao * nao * sizeof(real_t));
+    tracked_cudaMalloc(&d_vhf1, nao * nao * sizeof(real_t));
+
+    for (int pert = 0; pert < n_pert; pert++) {
+        // Build mo1_MO (nmo × nocc)
+        std::vector<double> mo1(nmo * nocc, 0.0);
+        for (int i = 0; i < nocc; i++)
+            for (int a = 0; a < nvir; a++)
+                mo1[(nocc + a) * nocc + i] = h_U[pert * nocc * nvir + i * nvir + a];
+        for (int j = 0; j < nocc; j++)
+            for (int i = 0; i < nocc; i++)
+                mo1[j * nocc + i] = -0.5 * s1oo[pert][j * nocc + i];
+
+        // temp[μ,i] = Σ_p C[μ,p] * mo1[p,i]  (= mo1_AO, in AO representation)
+        std::vector<double> temp_mi(nao * nocc, 0.0);
+        for (int mu = 0; mu < nao; mu++)
+            for (int i = 0; i < nocc; i++) {
+                double s = 0.0;
+                for (int p = 0; p < nmo; p++)
+                    s += h_C[mu * nao + p] * mo1[p * nocc + i];
+                temp_mi[mu * nocc + i] = s;
+            }
+
+        // dm1[μ,ν] = Σ_i temp[μ,i] * C[ν,i]
+        for (int mu = 0; mu < nao; mu++)
+            for (int nu = 0; nu < nao; nu++) {
+                double s = 0.0;
+                for (int i = 0; i < nocc; i++)
+                    s += temp_mi[mu * nocc + i] * h_C[nu * nao + i];
+                dm1_all[pert][mu * nao + nu] = s;
+            }
+
+        // dm1e[μ,ν] = Σ_i temp[μ,i] * ε_i * C[ν,i]
+        for (int mu = 0; mu < nao; mu++)
+            for (int nu = 0; nu < nao; nu++) {
+                double s = 0.0;
+                for (int i = 0; i < nocc; i++)
+                    s += temp_mi[mu * nocc + i] * h_eps[i] * h_C[nu * nao + i];
+                dm1e_all[pert][mu * nao + nu] = s;
+            }
+
+        // D1 = 2*(dm1 + dm1^T) for vhf1 computation
+        std::vector<double> D1(nao * nao);
+        for (int mu = 0; mu < nao; mu++)
+            for (int nu = 0; nu < nao; nu++)
+                D1[mu * nao + nu] = 2.0 * (dm1_all[pert][mu * nao + nu] + dm1_all[pert][nu * nao + mu]);
+
+        // vhf1 = G(D1) via ERI-method-native response
+        cudaMemcpy(d_D1, D1.data(), nao * nao * sizeof(double), cudaMemcpyHostToDevice);
+        eri_method_->compute_jk_response(d_D1, d_vhf1, nao);
+        std::vector<double> vhf1(nao * nao);
+        cudaMemcpy(vhf1.data(), d_vhf1, nao * nao * sizeof(double), cudaMemcpyDeviceToHost);
+
+        // F_tot = h1ao + vhf1 (total first-order Fock in AO)
+        std::vector<double> F_tot(nao * nao);
+        for (int k = 0; k < nao * nao; k++)
+            F_tot[k] = h1ao[pert][k] + vhf1[k];
+
+        // F_tot_MO = C^T F_tot C
+        std::vector<double> F_tot_mo = ao2mo_matrix(F_tot);
+
+        // mo_e1[i,j] = F_tot_MO[i,j] - 0.5*(ε_i + ε_j)*s1oo[i,j]
+        // Derived from d/dR(F C = S C ε): ε^(1)_{ij} = F^(1)_{ij} - 0.5*(ε_i+ε_j)*S^(1)_{ij}
+        for (int i = 0; i < nocc; i++)
+            for (int j = 0; j < nocc; j++)
+                mo_e1_all[pert][i * nocc + j] = F_tot_mo[i * nao + j]
+                    - 0.5 * (h_eps[i] + h_eps[j]) * s1oo[pert][i * nocc + j];
+    }
+
+    // --- Step 6: Assemble response Hessian ---
+    if (verbose) std::cout << "  Step 6: Assembling response Hessian..." << std::endl;
+
+    // resp[x,y] = 4 * <h1ao_x, dm1_y>       ... Fock derivative × response density
+    //           - 4 * <s1ao_x, dm1e_y>       ... overlap derivative × energy-weighted response density
+    //           - 2 * <s1oo_x, mo_e1_y>      ... overlap occ-occ × Lagrange multiplier
+    std::vector<double> resp_hessian(ndim * ndim, 0.0);
+
+    for (int x = 0; x < n_pert; x++) {
+        for (int y = 0; y < n_pert; y++) {
+            double term1 = 0.0, term2 = 0.0, term3 = 0.0;
+
+            for (int k = 0; k < nao * nao; k++) {
+                term1 += h1ao[x][k] * dm1_all[y][k];
+                term2 += s1ao[x][k] * dm1e_all[y][k];
+            }
+            for (int k = 0; k < nocc * nocc; k++)
+                term3 += s1oo[x][k] * mo_e1_all[y][k];
+
+            resp_hessian[x * ndim + y] = 4.0 * term1 - 4.0 * term2 - 2.0 * term3;
+        }
+    }
+
+    // Symmetrize response
+    for (int i = 0; i < ndim; i++)
+        for (int j = i + 1; j < ndim; j++)
+            resp_hessian[i * ndim + j] = resp_hessian[j * ndim + i] =
+                0.5 * (resp_hessian[i * ndim + j] + resp_hessian[j * ndim + i]);
+
+    // Full analytical Hessian = skeleton + response
+    std::vector<double> hessian(ndim * ndim);
+    for (int k = 0; k < ndim * ndim; k++)
+        hessian[k] = skel_hessian[k] + resp_hessian[k];
+
+    // Clean up GPU memory
+    tracked_cudaFree(d_eri_mo);
+    tracked_cudaFree(d_rhs);
+    tracked_cudaFree(d_U);
+    tracked_cudaFree(d_D1);
+    tracked_cudaFree(d_vhf1);
+
+    return hessian;
+}
+
+/**
  * @brief Compute the gradient of the total electronic energy
- * @details This function calculates the gradient of the total electronic energy with respect to nuclear coordinates.
  */
 std::vector<double> RHF::compute_Energy_Gradient() {
     PROFILE_FUNCTION();
 
+    if (post_hf_method_ == PostHFMethod::MP2) {
+        // MP2 gradient uses computeEnergyGradient_general with:
+        //   1-electron terms: P_relaxed (HF + MP2 unrelaxed + Z-vector)
+        //   Overlap term: W_MP2
+        //   2-electron term: D_HF (the ERI derivative kernel computes Γ=D⊗D which is the HF 2-PDM)
+        // Plus a separate non-separable 2-PDM contribution (Γ^MP2) — TODO
+        const int nao = num_basis;
+        const size_t nao2 = (size_t)nao * nao;
+        const size_t nao4 = nao2 * nao2;
+
+        real_t* d_P_relaxed = nullptr;   // 1-el: D_HF + dm1_relaxed (with z-vector)
+        real_t* d_P_unrelaxed = nullptr; // 2-el: D_HF + dm1_unrelaxed (without z-vector)
+        real_t* d_W_mp2 = nullptr;
+        real_t* d_Gamma_4idx = nullptr;
+        gansu::tracked_cudaMalloc(&d_P_relaxed, nao2 * sizeof(real_t));
+        gansu::tracked_cudaMalloc(&d_P_unrelaxed, nao2 * sizeof(real_t));
+        gansu::tracked_cudaMalloc(&d_W_mp2, nao2 * sizeof(real_t));
+        gansu::tracked_cudaMalloc(&d_Gamma_4idx, nao4 * sizeof(real_t));
+
+        eri_method_->compute_mp2_effective_densities(d_P_relaxed, d_W_mp2, d_Gamma_4idx, d_P_unrelaxed);
+
+        // MP2 gradient:
+        //   1-el:     P_relaxed (with z-vector, for kinetic + nuclear attraction)
+        //   2-el sep: P_unrelaxed (without z-vector, for separable 2-PDM)
+        //   gamma:    Γ^T2 (non-separable T2 cumulant)
+        //   overlap:  W (energy-weighted density with z-vector + Lagrangian)
+        auto gradient = gpu::computeEnergyGradient_general(
+            shell_type_infos, shell_pair_type_infos,
+            atoms.device_ptr(),
+            d_P_relaxed,                    // 1-electron: relaxed density
+            d_W_mp2,                        // overlap: energy-weighted density
+            d_P_unrelaxed,                  // 2-electron: UNRELAXED (no z-vector)
+            primitive_shells.device_ptr(),
+            boys_grid.device_ptr(),
+            cgto_normalization_factors.device_ptr(),
+            static_cast<int>(atoms.size()),
+            num_basis, verbose,
+            d_Gamma_4idx                    // non-separable 2-PDM: Γ^T2
+        );
+
+        gansu::tracked_cudaFree(d_P_relaxed);
+        gansu::tracked_cudaFree(d_P_unrelaxed);
+        gansu::tracked_cudaFree(d_W_mp2);
+        gansu::tracked_cudaFree(d_Gamma_4idx);
+        return gradient;
+    }
+
+    // HF gradient (default)
     return gpu::computeEnergyGradient_RHF(
         shell_type_infos,
         shell_pair_type_infos,
@@ -463,13 +940,38 @@ void RHF::report() {
             std::cout << "MP2" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::MP3){
             std::cout << "MP3" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::CC2){
+            std::cout << "CC2" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::CCSD){
             std::cout << "CCSD" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::CCSD_T){
             std::cout << "CCSD(T)" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::CIS){
+            std::cout << "CIS" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::ADC2){
+            std::cout << "ADC(2)" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::ADC2X){
+            std::cout << "ADC(2)-x" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::EOM_MP2){
+            std::cout << "EOM-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::EOM_CC2){
+            std::cout << "EOM-CC2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::EOM_CCSD){
+            std::cout << "EOM-CCSD" << std::endl;
         }
-        std::cout << "Post-HF energy correction: " << std::setprecision(17) << get_post_hf_energy() << " [hartree]" << std::endl;
-        std::cout << "Total Energy (including post-HF correction): " << std::setprecision(17) << get_total_energy() + get_post_hf_energy() << " [hartree]" << std::endl;
+
+        const auto& exc_energies = get_excitation_energies();
+        if(!exc_energies.empty()){
+            // Excited state methods: print detailed report
+            const auto& report = get_excited_state_report();
+            if(!report.empty()){
+                std::cout << report;
+            }
+        }else{
+            // Correlation energy methods (MP2, CCSD, etc.)
+            std::cout << "Post-HF energy correction: " << std::setprecision(17) << get_post_hf_energy() << " [hartree]" << std::endl;
+            std::cout << "Total Energy (including post-HF correction): " << std::setprecision(17) << get_total_energy() + get_post_hf_energy() << " [hartree]" << std::endl;
+        }
     }
 }
 
@@ -692,8 +1194,8 @@ std::vector<std::vector<real_t>> RHF::compute_wiberg_bond_order() {
 
     // Compute S^{1/2}
     gpu::computeSqrtOverlapDensitySqrtOverlapMatrix(
-        density_matrix.device_ptr(),
         overlap_matrix.device_ptr(),
+        density_matrix.device_ptr(),
         temp_matrix.data(),
         num_basis
     );
@@ -728,6 +1230,319 @@ std::vector<std::vector<real_t>> RHF::compute_wiberg_bond_order() {
 
 
     return wiberg_bond_order_matrix;
+}
+
+// ============================================================
+//  ADIIS/EDIIS convergence method
+// ============================================================
+
+void Convergence_RHF_ADIIS::get_new_fock_matrix() {
+    const int nb = num_basis_;
+    const size_t nb2 = (size_t)nb * nb;
+
+    // Store current Fock, Density, Energy
+    const int idx = iteration_ % num_prev_;
+    cudaMemcpy(&prev_fock_matrices.device_ptr()[idx * nb2],
+               hf_.get_fock_matrix().device_ptr(), nb2 * sizeof(real_t), cudaMemcpyDeviceToDevice);
+    cudaMemcpy(&prev_density_matrices.device_ptr()[idx * nb2],
+               hf_.get_density_matrix().device_ptr(), nb2 * sizeof(real_t), cudaMemcpyDeviceToDevice);
+    prev_energies[idx] = hf_.get_energy();
+
+    // Also store DIIS error for fallback to DIIS near convergence
+    gpu::computeDIISErrorMatrix(
+        hf_.get_overlap_matrix().device_ptr(),
+        hf_.get_transform_matrix().device_ptr(),
+        hf_.get_fock_matrix().device_ptr(),
+        hf_.get_density_matrix().device_ptr(),
+        error_matrix.device_ptr(), nb, false);
+    cudaMemcpy(&prev_error_matrices.device_ptr()[idx * nb2],
+               error_matrix.device_ptr(), nb2 * sizeof(real_t), cudaMemcpyDeviceToDevice);
+
+    const int n = std::min(iteration_ + 1, num_prev_);
+    iteration_++;
+
+    if (n <= 1) return;  // first iteration: no extrapolation
+
+    // Compute Tr[D_i F_j] matrix on host
+    // Copy all stored D and F to host
+    std::vector<real_t> h_D(n * nb2), h_F(n * nb2);
+    for (int k = 0; k < n; k++) {
+        int ki = (iteration_ - n + k) % num_prev_;
+        cudaMemcpy(&h_D[k * nb2], &prev_density_matrices.device_ptr()[ki * nb2],
+                   nb2 * sizeof(real_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&h_F[k * nb2], &prev_fock_matrices.device_ptr()[ki * nb2],
+                   nb2 * sizeof(real_t), cudaMemcpyDeviceToHost);
+    }
+    // df[i][j] = Tr[D_i F_j] = Σ_{μν} D_i(μν) F_j(νμ) = Σ D_i(μν) F_j(μν) (symmetric)
+    std::vector<real_t> df(n * n, 0.0);
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++) {
+            real_t tr = 0;
+            for (size_t k = 0; k < nb2; k++)
+                tr += h_D[i * nb2 + k] * h_F[j * nb2 + k];
+            df[i * n + j] = tr;
+        }
+
+    // Collect energies for current window
+    std::vector<real_t> energies(n);
+    for (int k = 0; k < n; k++) {
+        int ki = (iteration_ - n + k) % num_prev_;
+        energies[k] = prev_energies[ki];
+    }
+
+    // Check DIIS error norm to decide EDIIS vs ADIIS vs DIIS
+    real_t err_norm = 0;
+    {
+        std::vector<real_t> h_err(nb2);
+        int newest_idx = (iteration_ - 1) % num_prev_;
+        cudaMemcpy(h_err.data(), &prev_error_matrices.device_ptr()[newest_idx * nb2],
+                   nb2 * sizeof(real_t), cudaMemcpyDeviceToHost);
+        for (auto v : h_err) err_norm += v * v;
+        err_norm = std::sqrt(err_norm);
+    }
+
+    std::vector<real_t> coeffs;
+    std::string method_used;
+    if (mode_ == ADIISMode::ADIIS) {
+        coeffs = solve_adiis_coefficients(n, df, n - 1);
+        method_used = "ADIIS";
+    } else if (mode_ == ADIISMode::EDIIS) {
+        coeffs = solve_ediis_coefficients(n, energies, df);
+        method_used = "EDIIS";
+    } else {  // AEDIIS: automatic switching
+        if (err_norm < 1e-1) {
+            gpu::computeFockMatrixDIIS(
+                prev_error_matrices.device_ptr(),
+                prev_fock_matrices.device_ptr(),
+                hf_.get_fock_matrix().device_ptr(),
+                n, nb);
+            return;
+        } else if (err_norm < 1.0) {
+            coeffs = solve_adiis_coefficients(n, df, n - 1);
+            method_used = "ADIIS";
+        } else {
+            coeffs = solve_ediis_coefficients(n, energies, df);
+            method_used = "EDIIS";
+        }
+    }
+
+    if (verbose)
+        std::cout << "    [" << method_used << "] err=" << err_norm << " c=[";
+
+    // F_new = Σ c_i F_i
+    // Zero out Fock, then accumulate
+    cudaMemset(hf_.get_fock_matrix().device_ptr(), 0, nb2 * sizeof(real_t));
+    cublasHandle_t handle = gpu::GPUHandle::cublas();
+    for (int k = 0; k < n; k++) {
+        int ki = (iteration_ - n + k) % num_prev_;
+        real_t c = coeffs[k];
+        if (verbose) std::cout << (k > 0 ? "," : "") << c;
+        cublasDaxpy(handle, (int)nb2, &c,
+                    &prev_fock_matrices.device_ptr()[ki * nb2], 1,
+                    hf_.get_fock_matrix().device_ptr(), 1);
+    }
+    if (verbose) std::cout << "]" << std::endl;
+}
+
+std::vector<real_t> Convergence_RHF_ADIIS::solve_adiis_coefficients(
+    int n, const std::vector<real_t>& df, int newest) const
+{
+    // ADIIS cost: minimize 2*Σ c_i*(df[i,n]-df[n,n]) + Σ c_i*c_j*(df[i,j]-df[i,n]-df[n,j]+df[n,n])
+    // subject to c_i >= 0, Σ c_i = 1
+    // Use parameterization c_i = x_i^2 / Σ x_j^2 and BFGS-like iteration
+    // For small n, simple iterative reweighting works.
+    // Simplified: use uniform coefficients as starting point, then a few gradient steps.
+
+    real_t dn_fn = df[newest * n + newest];
+    std::vector<real_t> dd_fn(n);
+    std::vector<real_t> df_shifted(n * n);
+    for (int i = 0; i < n; i++) {
+        dd_fn[i] = df[i * n + newest] - dn_fn;
+        for (int j = 0; j < n; j++)
+            df_shifted[i * n + j] = df[i * n + j] - df[i * n + newest] - df[newest * n + j] + dn_fn;
+    }
+
+    // x parameterization: c_i = x_i^2 / sum(x^2)
+    std::vector<real_t> x(n, 1.0);
+
+    for (int iter = 0; iter < 50; iter++) {
+        real_t x2sum = 0;
+        for (int i = 0; i < n; i++) x2sum += x[i] * x[i];
+        std::vector<real_t> c(n);
+        for (int i = 0; i < n; i++) c[i] = x[i] * x[i] / x2sum;
+
+        // Gradient of cost w.r.t. x
+        std::vector<real_t> fc(n, 0.0);
+        for (int k = 0; k < n; k++) {
+            fc[k] = 2.0 * dd_fn[k];
+            for (int j = 0; j < n; j++)
+                fc[k] += c[j] * df_shifted[k * n + j] + c[j] * df_shifted[j * n + k];
+        }
+
+        std::vector<real_t> grad(n, 0.0);
+        for (int nn = 0; nn < n; nn++) {
+            for (int k = 0; k < n; k++) {
+                real_t dcdk = (k == nn ? x[nn] * x2sum - x[nn] * x[nn] * x[nn] : -x[nn] * x[nn] * x[k]);
+                dcdk *= 2.0 / (x2sum * x2sum);
+                grad[nn] += fc[k] * dcdk;
+            }
+        }
+
+        real_t grad_norm = 0;
+        for (auto g : grad) grad_norm += g * g;
+        if (std::sqrt(grad_norm) < 1e-10) break;
+
+        // Simple steepest descent with small step
+        real_t step = 0.1;
+        for (int i = 0; i < n; i++) x[i] -= step * grad[i];
+        // Keep x positive
+        for (int i = 0; i < n; i++) if (x[i] < 0.01) x[i] = 0.01;
+    }
+
+    real_t x2sum = 0;
+    for (int i = 0; i < n; i++) x2sum += x[i] * x[i];
+    std::vector<real_t> c(n);
+    for (int i = 0; i < n; i++) c[i] = x[i] * x[i] / x2sum;
+    return c;
+}
+
+std::vector<real_t> Convergence_RHF_ADIIS::solve_ediis_coefficients(
+    int n, const std::vector<real_t>& energies, const std::vector<real_t>& df) const
+{
+    // EDIIS cost: minimize Σ c_i E_i - Σ c_i c_j (diag_i + diag_j - df_ij - df_ji) / 2
+    // where diag_i = df[i,i] = Tr[D_i F_i]
+    std::vector<real_t> diag(n);
+    for (int i = 0; i < n; i++) diag[i] = df[i * n + i];
+
+    std::vector<real_t> df_sym(n * n);
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+            df_sym[i * n + j] = diag[i] + diag[j] - df[i * n + j] - df[j * n + i];
+
+    std::vector<real_t> x(n, 1.0);
+
+    for (int iter = 0; iter < 50; iter++) {
+        real_t x2sum = 0;
+        for (int i = 0; i < n; i++) x2sum += x[i] * x[i];
+        std::vector<real_t> c(n);
+        for (int i = 0; i < n; i++) c[i] = x[i] * x[i] / x2sum;
+
+        // fc_k = E_k - 2 Σ_i c_i df_sym[i,k]
+        std::vector<real_t> fc(n, 0.0);
+        for (int k = 0; k < n; k++) {
+            fc[k] = energies[k];
+            for (int i = 0; i < n; i++)
+                fc[k] -= 2.0 * c[i] * df_sym[i * n + k];
+        }
+
+        std::vector<real_t> grad(n, 0.0);
+        for (int nn = 0; nn < n; nn++) {
+            for (int k = 0; k < n; k++) {
+                real_t dcdk = (k == nn ? x[nn] * x2sum - x[nn] * x[nn] * x[nn] : -x[nn] * x[nn] * x[k]);
+                dcdk *= 2.0 / (x2sum * x2sum);
+                grad[nn] += fc[k] * dcdk;
+            }
+        }
+
+        real_t grad_norm = 0;
+        for (auto g : grad) grad_norm += g * g;
+        if (std::sqrt(grad_norm) < 1e-10) break;
+
+        real_t step = 0.1;
+        for (int i = 0; i < n; i++) x[i] -= step * grad[i];
+        for (int i = 0; i < n; i++) if (x[i] < 0.01) x[i] = 0.01;
+    }
+
+    real_t x2sum = 0;
+    for (int i = 0; i < n; i++) x2sum += x[i] * x[i];
+    std::vector<real_t> c(n);
+    for (int i = 0; i < n; i++) c[i] = x[i] * x[i] / x2sum;
+    return c;
+}
+
+// ============================================================
+//  MINAO initial guess
+// ============================================================
+void InitialGuess_RHF_MINAO::guess() {
+    const int nb = hf_.get_num_basis();
+    const size_t nb2 = (size_t)nb * nb;
+
+    // Resolve ANO-RCC-MB basis path relative to calculation basis
+    std::filesystem::path gbs_path(hf_.get_gbsfilename());
+    std::filesystem::path minao_path = gbs_path.parent_path() / "ano-rcc-mb.gbs";
+    std::cout << " [MINAO] Loading ANO-RCC-MB from: " << minao_path << std::endl;
+
+    BasisSet calc_basis = BasisSet::construct_from_gbs(hf_.get_gbsfilename());
+    BasisSet minao_basis = BasisSet::construct_from_gbs(minao_path.string());
+
+    // Get atoms on host
+    const auto& atoms_dev = hf_.get_atoms();
+    std::vector<Atom> atoms_host(atoms_dev.size());
+    cudaMemcpy(atoms_host.data(), atoms_dev.device_ptr(),
+               atoms_host.size() * sizeof(Atom), cudaMemcpyDeviceToHost);
+
+    // Build MINAO occupation vector
+    int n_minao = 0;
+    std::vector<double> occ;
+    for (size_t ia = 0; ia < atoms_host.size(); ia++) {
+        const std::string elem = atomic_number_to_element_name(atoms_host[ia].atomic_number);
+        const auto& ebs = minao_basis.get_element_basis_set(elem);
+        auto atom_occ = get_minao_occupations(atoms_host[ia].atomic_number, ebs);
+        occ.insert(occ.end(), atom_occ.begin(), atom_occ.end());
+        n_minao += (int)atom_occ.size();
+    }
+    std::cout << " [MINAO] n_calc=" << nb << " n_minao=" << n_minao
+              << " n_electrons(occ)=" << std::accumulate(occ.begin(), occ.end(), 0.0) << std::endl;
+
+    // Compute cross overlap S_cross (n_calc × n_minao)
+    auto S_cross = compute_cross_overlap(atoms_host, calc_basis, minao_basis);
+
+    // Compute S_calc overlap on host (reuse from HF object)
+    hf_.get_overlap_matrix().toHost();
+    std::vector<double> S_calc(nb2);
+    std::memcpy(S_calc.data(), hf_.get_overlap_matrix().host_ptr(), nb2 * sizeof(double));
+
+    // Projection: P = S_calc^{-1} × S_cross
+    // Use Cholesky: S_calc = L L^T, solve L L^T P = S_cross
+    // Or use transform matrix X: S_calc^{-1} = X X^T (where X = S^{-1/2})
+    // P = X X^T S_cross = X (X^T S_cross)
+    hf_.get_transform_matrix().toHost();
+    std::vector<double> X(nb2);
+    std::memcpy(X.data(), hf_.get_transform_matrix().host_ptr(), nb2 * sizeof(double));
+
+    // tmp = X^T × S_cross (nb × n_minao)
+    std::vector<double> tmp(nb * n_minao, 0.0);
+    for (int i = 0; i < nb; i++)
+        for (int j = 0; j < n_minao; j++)
+            for (int k = 0; k < nb; k++)
+                tmp[i * n_minao + j] += X[k * nb + i] * S_cross[k * n_minao + j];
+
+    // P = X × tmp (nb × n_minao)
+    std::vector<double> P(nb * n_minao, 0.0);
+    for (int i = 0; i < nb; i++)
+        for (int j = 0; j < n_minao; j++)
+            for (int k = 0; k < nb; k++)
+                P[i * n_minao + j] += X[i * nb + k] * tmp[k * n_minao + j];
+
+    // D = P × diag(occ) × P^T (nb × nb)
+    // Scale columns: P_occ[i][j] = P[i][j] * occ[j]
+    std::vector<double> D(nb2, 0.0);
+    for (int i = 0; i < nb; i++)
+        for (int j = 0; j < nb; j++) {
+            double sum = 0;
+            for (int k = 0; k < n_minao; k++)
+                sum += P[i * n_minao + k] * occ[k] * P[j * n_minao + k];
+            D[i * nb + j] = sum;
+        }
+
+    // Upload density to GPU
+    cudaMemcpy(hf_.get_density_matrix().device_ptr(), D.data(), nb2 * sizeof(real_t), cudaMemcpyHostToDevice);
+    hf_.compute_fock_matrix();
+    hf_.compute_coefficient_matrix();
+    hf_.compute_density_matrix();
+    hf_.compute_fock_matrix();
+
+    std::cout << " [MINAO] Initial guess ready." << std::endl;
 }
 
 } // namespace gansu

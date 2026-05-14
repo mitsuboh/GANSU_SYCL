@@ -22,7 +22,9 @@
 #include "types.hpp"
 #include "device_host_memory.hpp"
 
+#ifndef GANSU_CPU_ONLY
 #include <cuda_runtime.h> // for int2 type
+#endif
 
 
 namespace gansu{
@@ -63,6 +65,16 @@ public:
      * @details This function must be implemented in the derived class.
     */
     virtual std::string get_algorithm_name() = 0; ///< Get the algorithm name
+    virtual const real_t* get_eri_matrix_device() const { return nullptr; } ///< AO ERI (stored only)
+
+    /// Build full MO ERI from AO ERI + coefficient matrix.
+    /// Returns device pointer to MO ERI [nmo⁴]. Caller must free with tracked_cudaFree.
+    /// Default: uses get_eri_matrix_device() + 4-index AO→MO transform.
+    virtual real_t* build_mo_eri(const real_t* d_C, int nmo) const;
+
+    /// Compute G(D) = 2J[D] - K[D] (two-electron response) from an arbitrary density matrix.
+    /// Default: uses get_eri_matrix_device() + computeFockMatrix_RHF with zero core Hamiltonian.
+    virtual void compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const;
 
     /**
      * @brief Check if the post-HF method is supported
@@ -82,6 +94,18 @@ public:
         */
     virtual real_t compute_mp2_energy(){
         THROW_EXCEPTION("MP2 energy computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute MP2 effective density matrices for gradient calculation
+     * @param d_P_eff   Output: effective 1-PDM in AO basis (num_basis × num_basis)
+     * @param d_W_eff   Output: effective energy-weighted density in AO basis
+     * @param d_Gamma_eff Output: effective 2-PDM density pair for ERI derivative contraction
+     * @details Computes relaxed MP2 density (unrelaxed + Z-vector) and transforms to AO basis.
+     *          The caller uses these to compute the MP2 gradient via existing integral derivative kernels.
+     */
+    virtual void compute_mp2_effective_densities(real_t* d_P_eff, real_t* d_W_eff, real_t* d_Gamma_eff, real_t* d_P_2el) {
+        THROW_EXCEPTION("MP2 gradient is not supported for the selected ERI method.");
     }
 
     /**
@@ -107,8 +131,22 @@ public:
         * @return CCSD energy
         * @details This function computes the CCSD energy.
         */
+    virtual real_t compute_cc2_energy(){
+        THROW_EXCEPTION("CC2 energy computation is not supported for the selected ERI method.");
+    }
+
     virtual real_t compute_ccsd_energy(){
         THROW_EXCEPTION("CCSD energy computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute CCSD 1-RDM (non-relaxed correlation density)
+     * @details Solves CCSD Lambda equations and constructs the spin-traced
+     *          1-RDM D_pq in MO basis, then transforms to AO. Stored via
+     *          RHF::set_ccsd_1rdm_{ao,mo}. Mainly for DMET solver use.
+     */
+    virtual void compute_ccsd_density(){
+        THROW_EXCEPTION("CCSD density is not supported for the selected ERI method.");
     }
 
     /**
@@ -127,6 +165,51 @@ public:
         */
     virtual real_t compute_fci_energy(){
         THROW_EXCEPTION("FCI energy computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute CIS excited states
+     * @param n_states Number of excited states to compute
+     * @details This function computes CIS excited state energies.
+     */
+    virtual void compute_cis(int n_states){
+        THROW_EXCEPTION("CIS computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute ADC(2) excited states
+     * @param n_states Number of excited states to compute
+     */
+    virtual void compute_adc2(int n_states){
+        THROW_EXCEPTION("ADC(2) computation is not supported for the selected ERI method.");
+    }
+
+    virtual void compute_adc2x(int n_states){
+        THROW_EXCEPTION("ADC(2)-x computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute EOM-MP2 excited states
+     * @param n_states Number of excited states to compute
+     */
+    virtual void compute_eom_mp2(int n_states){
+        THROW_EXCEPTION("EOM-MP2 computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute EOM-CC2 excited states
+     * @param n_states Number of excited states to compute
+     */
+    virtual void compute_eom_cc2(int n_states){
+        THROW_EXCEPTION("EOM-CC2 computation is not supported for the selected ERI method.");
+    }
+
+    /**
+     * @brief Compute EOM-CCSD excited states
+     * @param n_states Number of excited states to compute
+     */
+    virtual void compute_eom_ccsd(int n_states){
+        THROW_EXCEPTION("EOM-CCSD computation is not supported for the selected ERI method.");
     }
 
 };
@@ -153,6 +236,7 @@ public:
     void precomputation() override;
 
     std::string get_algorithm_name() override { return "Stored"; } ///< Get the algorithm name
+    const real_t* get_eri_matrix_device() const { return eri_matrix_.device_ptr(); }
 
     bool supports_post_hf_method(PostHFMethod method) const override {
         if( method == PostHFMethod::None // always supported
@@ -160,8 +244,16 @@ public:
             || method == PostHFMethod::MP2  // The stored ERI method supports MP2
             || method == PostHFMethod::MP3  // The stored ERI method supports MP3
             || method == PostHFMethod::MP4  // The stored ERI method supports MP4
+            || method == PostHFMethod::CC2  // The stored ERI method supports CC2
             || method == PostHFMethod::CCSD // The stored ERI method supports CCSD
             || method == PostHFMethod::CCSD_T // The stored ERI method supports CCSD(T)
+            || method == PostHFMethod::CCSD_DENSITY // CCSD + 1-RDM (Lambda)
+            || method == PostHFMethod::CIS  // The stored ERI method supports CIS
+            || method == PostHFMethod::ADC2 // The stored ERI method supports ADC(2)
+            || method == PostHFMethod::ADC2X // The stored ERI method supports ADC(2)-x
+            || method == PostHFMethod::EOM_MP2 // The stored ERI method supports EOM-MP2
+            || method == PostHFMethod::EOM_CC2 // The stored ERI method supports EOM-CC2
+            || method == PostHFMethod::EOM_CCSD // The stored ERI method supports EOM-CCSD
           ){
             return true;
         }
@@ -186,8 +278,8 @@ public:
     ERI_RI(const HF& hf, const Molecular& auxiliary_molecular); ///< Constructor
     
     ERI_RI(const ERI_RI&) = delete; ///< copy constructor is deleted
-    virtual ~ERI_RI() = default; ///< destructor
-    
+    virtual ~ERI_RI(); ///< destructor
+
     void precomputation() override;
 
     DeviceHostMemory<PrimitiveShell>& get_auxiliary_primitive_shells() { return auxiliary_primitive_shells_; } ///< Get the auxiliary primitive shells
@@ -195,12 +287,33 @@ public:
 
     std::string get_algorithm_name() override { return "RI"; } ///< Get the algorithm name
 
-    //suzuki
     DeviceHostMatrix<real_t>& get_intermediate_matrix_B() { return intermediate_matrix_B_; }
 
+    /// Reconstruct full AO ERI from B matrix: (μν|λσ) = Σ_Q B(Q,μν) B(Q,λσ)
+    void reconstruct_ao_eri();
+    const real_t* get_eri_matrix_device() const override;
+
+    /// Build full MO ERI directly from B: B→B_mo→(pq|rs) without nao⁴ intermediate
+    /// Returns device pointer to MO ERI [nmo⁴]. Caller must free with tracked_cudaFree.
+    real_t* build_mo_eri(const real_t* d_C, int nmo) const override;
+
+    /// Compute G(D) using RI B-matrix based J/K build (no AO ERI reconstruction needed).
+    void compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const override;
+
     bool supports_post_hf_method(PostHFMethod method) const override {
-        if( method == PostHFMethod::None // always supported
-         || method == PostHFMethod::MP2  // The RI ERI method supports MP2
+        if( method == PostHFMethod::None
+         || method == PostHFMethod::MP2
+         || method == PostHFMethod::MP3
+         || method == PostHFMethod::CC2
+         || method == PostHFMethod::CCSD
+         || method == PostHFMethod::CCSD_T
+         || method == PostHFMethod::CIS
+         || method == PostHFMethod::ADC2
+         || method == PostHFMethod::ADC2X
+         || method == PostHFMethod::EOM_MP2
+         || method == PostHFMethod::EOM_CC2
+         || method == PostHFMethod::EOM_CCSD
+         || method == PostHFMethod::FCI
           ){
             return true;
         }
@@ -235,6 +348,10 @@ protected:
     // d_tmp1_ and d_tmp2_ will be intermediate matrices X and X_packed (coefficient-matrix based).
     DeviceHostMatrix<real_t> d_tmp1_;
     DeviceHostMatrix<real_t> d_tmp2_;
+
+    // Reconstructed full AO ERI (lazily allocated for post-HF)
+    mutable real_t* d_eri_reconstructed_ = nullptr;
+    mutable bool eri_reconstructed_ = false;
 };
 
 
@@ -256,14 +373,31 @@ public:
 
     std::string get_algorithm_name() override { return "Direct"; } ///< Get the algorithm name
 
+    /// Reconstruct full AO ERI by computing all integrals (lazy, for post-HF)
+    void reconstruct_ao_eri();
+    const real_t* get_eri_matrix_device() const override;
+
     bool supports_post_hf_method(PostHFMethod method) const override {
-        if( method == PostHFMethod::None // always supported
+        if( method == PostHFMethod::None
+         || method == PostHFMethod::MP2
+         || method == PostHFMethod::MP3
+         || method == PostHFMethod::MP4
+         || method == PostHFMethod::CC2
+         || method == PostHFMethod::CCSD
+         || method == PostHFMethod::CCSD_T
+         || method == PostHFMethod::CIS
+         || method == PostHFMethod::ADC2
+         || method == PostHFMethod::ADC2X
+         || method == PostHFMethod::EOM_MP2
+         || method == PostHFMethod::EOM_CC2
+         || method == PostHFMethod::EOM_CCSD
+         || method == PostHFMethod::FCI
           ){
             return true;
         }
         return false;
     }
-    
+
 protected:
     const HF& hf_; ///< HF. This excludes MOs.
     const int num_basis_;
@@ -278,38 +412,91 @@ protected:
     DeviceHostMatrix<real_t> density_matrix_diff_shell_;
     DeviceHostMatrix<real_t> fock_matrix_prev_;
     bool is_first_call_ = true; ///< Reset per SCF solve for density difference tracking
+
+    // Reconstructed full AO ERI (lazily allocated for post-HF)
+    mutable real_t* d_eri_reconstructed_ = nullptr;
+    mutable bool eri_reconstructed_ = false;
 };
 
 
 /**
  * @brief ERI_Hash class for the electron repulsion integrals (ERIs) using hash memory
  */
+enum class HashFockMethod { Compact, Indexed, Fullscan };
+
 class ERI_Hash: public ERI {
 public:
-    
+
     ERI_Hash(const HF& hf); ///< Constructor
-        
+
     ERI_Hash(const ERI_Hash&) = delete; ///< copy constructor is deleted
-    virtual ~ERI_Hash() = default; ///< destructor
-        
+    virtual ~ERI_Hash(); ///< destructor
+
     void precomputation() override;
 
     std::string get_algorithm_name() override { return "Hash"; } ///< Get the algorithm name
-    
+
+    void set_hash_fock_method(HashFockMethod m) { hash_fock_method_ = m; }
+    HashFockMethod get_hash_fock_method() const { return hash_fock_method_; }
+
+    /// Compute G(D) = 2J[D] - K[D] using Hash ERI (reuses Fock construction with H=0)
+    void compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const override;
+
+    /// Build full MO ERI tensor from COO AO ERI
+    real_t* build_mo_eri(const real_t* d_C, int nmo) const override;
+
+    /// On CPU the hash is not built; we instead return the cached dense tensor
+    /// that precomputation() produced via gpu::computeERIMatrix.
+    const real_t* get_eri_matrix_device() const override {
+        return d_eri_cpu_tensor_;  // nullptr on GPU (hash is used instead)
+    }
+
     bool supports_post_hf_method(PostHFMethod method) const override {
-        if( method == PostHFMethod::None // always supported
+        // With build_mo_eri, all post-HF methods are supported
+        if( method == PostHFMethod::None
+         || method == PostHFMethod::MP2
+         || method == PostHFMethod::MP3
+         || method == PostHFMethod::MP4
+         || method == PostHFMethod::CC2
+         || method == PostHFMethod::CCSD
+         || method == PostHFMethod::CCSD_T
+         || method == PostHFMethod::CIS
+         || method == PostHFMethod::ADC2
+         || method == PostHFMethod::ADC2X
+         || method == PostHFMethod::EOM_MP2
+         || method == PostHFMethod::EOM_CC2
+         || method == PostHFMethod::EOM_CCSD
+         || method == PostHFMethod::FCI
           ){
             return true;
         }
         return false;
     }
-    
+
 protected:
     const HF& hf_; ///< HF. This excludes MOs.
     const int num_basis_;
 
-    // ここにHash memoryを宣言
-    
+    // Compact COO storage (for Push-type Fock construction)
+    unsigned long long* d_coo_keys_;    ///< Compact canonical keys
+    real_t*             d_coo_values_;  ///< Compact ERI values
+    size_t              num_entries_;   ///< Number of unique ERI entries
+
+    // Hash table (kept for O(1) random access lookup, e.g. Post-HF)
+    unsigned long long* d_hash_keys_;   ///< Full hash table keys
+    real_t*             d_hash_values_; ///< Full hash table values
+    size_t              hash_capacity_mask_; ///< capacity - 1
+
+    // Indexed: non-empty slot indices (for Indexed method)
+    size_t*             d_nonzero_indices_; ///< Indices of non-empty slots
+    size_t              num_nonzero_;   ///< Number of non-empty slots
+
+    HashFockMethod      hash_fock_method_ = HashFockMethod::Compact;
+
+    // CPU fallback: a full 4D AO ERI tensor built in precomputation() when
+    // gpu_available() is false.  The hash-table machinery above is skipped
+    // on CPU and the Fock path uses this tensor via computeFockMatrix_RHF.
+    real_t*             d_eri_cpu_tensor_ = nullptr;
 };
 
 
@@ -323,10 +510,10 @@ class ERI_RI_Direct: public ERI {
 public:
 
     ERI_RI_Direct(const HF& hf, const Molecular& auxiliary_molecular); ///< Constructor
-    
+
     ERI_RI_Direct(const ERI_RI_Direct&) = delete; ///< copy constructor is deleted
-    virtual ~ERI_RI_Direct() = default; ///< destructor
-    
+    virtual ~ERI_RI_Direct(); ///< destructor
+
     void precomputation() override;
 
     DeviceHostMemory<PrimitiveShell>& get_auxiliary_primitive_shells() { return auxiliary_primitive_shells_; } ///< Get the auxiliary primitive shells
@@ -334,7 +521,14 @@ public:
 
     std::string get_algorithm_name() override { return "Direct-RI"; } ///< Get the algorithm name
 
+    /// On CPU, lazily reconstruct the dense AO ERI tensor from
+    /// intermediate_matrix_B_cpu_ so the base-class build_mo_eri can be used
+    /// as a uniform post-HF fallback.  On GPU returns nullptr (unused).
+    const real_t* get_eri_matrix_device() const override;
 
+    bool supports_post_hf_method(PostHFMethod method) const override {
+        return method == PostHFMethod::None || method == PostHFMethod::MP2;
+    }
 
 protected:
     const HF& hf_; ///< HF. This excludes MOs.
@@ -357,6 +551,17 @@ protected:
     // 初回用
     DeviceHostMemory<real_t> schwarz_upper_bound_factors_for_SAD_K_computation;
     DeviceHostMemory<size_t2> primitive_shell_pair_indices_for_SAD_K_computation;
+
+    // CPU-only: cached RI B matrix for the fallback Fock path.
+    // On GPU the specialized Direct/SemiDirect/Hash kernels do not need this
+    // buffer so we allocate it as a 1x1 placeholder; on CPU it is built in
+    // precomputation() and reused every SCF iteration.
+    DeviceHostMatrix<real_t> intermediate_matrix_B_cpu_;
+
+    // CPU-only: lazily reconstructed dense AO ERI tensor (nao² x nao²) built
+    // from intermediate_matrix_B_cpu_ via B^T * B.  Used by post-HF methods
+    // that go through get_eri_matrix_device() + base-class build_mo_eri.
+    mutable real_t* d_eri_reconstructed_cpu_ = nullptr;
 };
 
 

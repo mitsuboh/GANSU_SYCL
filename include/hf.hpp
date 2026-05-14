@@ -111,6 +111,8 @@ public:
      */
     int get_num_electrons() const { return num_electrons; }
 
+    real_t get_energy_difference() const { return energy_difference_; } ///< Get the energy difference from the previous iteration
+
     /**
      * @brief Get the number of alpha electrons
      */
@@ -268,6 +270,69 @@ public:
     real_t get_post_hf_energy() const { return post_hf_energy_; } ///< Get the post-HF energy
 
     /**
+     * @brief Set the post-HF energy (called by ERI methods that compute correlation energy internally)
+     */
+    void set_post_hf_energy(real_t energy) { post_hf_energy_ = energy; }
+
+    /// CCSD 1-RDM accessors (for DMET / property post-analysis)
+    std::vector<real_t>& get_ccsd_1rdm_mo() { return ccsd_1rdm_mo_; }
+    std::vector<real_t>& get_ccsd_1rdm_ao() { return ccsd_1rdm_ao_; }
+    const std::vector<real_t>& get_ccsd_1rdm_mo() const { return ccsd_1rdm_mo_; }
+    const std::vector<real_t>& get_ccsd_1rdm_ao() const { return ccsd_1rdm_ao_; }
+
+    /**
+     * @brief Get the number of excited states to compute
+     */
+    int get_n_excited_states() const { return n_excited_states_; }
+
+    /**
+     * @brief Get ADC(2) solver mode: "schur_static", "schur_omega", or "full"
+     */
+    const std::string& get_adc2_solver() const { return adc2_solver_; }
+
+    /**
+     * @brief Get EOM-MP2 solver mode: "full" or "schur"
+     */
+    const std::string& get_eom_mp2_solver() const { return eom_mp2_solver_; }
+
+    /**
+     * @brief Get EOM-CC2 solver mode: "auto", "schur_static", "schur_omega", or "full"
+     */
+    const std::string& get_eom_cc2_solver() const { return eom_cc2_solver_; }
+
+    /**
+     * @brief Get spin type for excited states: "singlet" or "triplet"
+     */
+    const std::string& get_spin_type() const { return spin_type_; }
+    bool is_triplet() const { return spin_type_ == "triplet"; }
+
+    /**
+     * @brief Get excitation energies (populated after CIS/EOM calculations)
+     */
+    const std::vector<real_t>& get_excitation_energies() const { return excitation_energies_; }
+
+    /**
+     * @brief Set excitation energies (called by ERI compute_cis etc.)
+     */
+    void set_excitation_energies(const std::vector<real_t>& energies) { excitation_energies_ = energies; }
+
+    /**
+     * @brief Get oscillator strengths (populated after excited state calculations)
+     */
+    const std::vector<real_t>& get_oscillator_strengths() const { return oscillator_strengths_; }
+
+    /**
+     * @brief Set oscillator strengths (called by ERI compute_cis etc.)
+     */
+    void set_oscillator_strengths(const std::vector<real_t>& strengths) { oscillator_strengths_ = strengths; }
+
+    /**
+     * @brief Get/set excited state report string (printed in final summary)
+     */
+    const std::string& get_excited_state_report() const { return excited_state_report_; }
+    void set_excited_state_report(const std::string& report) { excited_state_report_ = report; }
+
+    /**
      * @brief Get whether the coefficient matrix has been computed
      */
     bool get_hasMatrixC() const { return hasMatrixC_; }
@@ -336,6 +401,18 @@ protected:
     // Post-HF methods
     PostHFMethod post_hf_method_; ///< Post-HF method
     real_t post_hf_energy_; ///< Post-HF energy
+    int n_excited_states_; ///< Number of excited states to compute
+    std::string adc2_solver_; ///< ADC(2) solver mode: schur_static, schur_omega, full
+    std::string eom_mp2_solver_; ///< EOM-MP2 solver mode: full, schur
+    std::string eom_cc2_solver_; ///< EOM-CC2 solver mode: auto, schur_static, schur_omega, full
+    std::string spin_type_; ///< Spin type for excited states: "singlet" or "triplet"
+    std::vector<real_t> excitation_energies_; ///< Excitation energies (CIS/EOM)
+    std::vector<real_t> oscillator_strengths_; ///< Oscillator strengths (CIS/EOM)
+    std::string excited_state_report_; ///< Formatted excited state report for final summary
+
+    // CCSD 1-RDM (correlation density, non-relaxed). Filled by CCSD_DENSITY method.
+    std::vector<real_t> ccsd_1rdm_mo_; ///< [nao*nao] row-major, MO basis (incl. HF reference)
+    std::vector<real_t> ccsd_1rdm_ao_; ///< [nao*nao] row-major, AO basis
 
 
     // for Diect SCF
@@ -484,7 +561,16 @@ public:
      * @details The result can be used for geometry optimization or force calculations.
      */
     virtual std::vector<double> compute_Energy_Gradient() = 0;
-    
+
+    /**
+     * @brief Compute the analytic Hessian of the total electronic energy
+     * @details Returns the second derivative matrix d²E/dR_i dR_j as a flat vector
+     *          of size (3*num_atoms)^2 in row-major order.
+     * @return Hessian matrix as flat vector
+     */
+    virtual std::vector<double> compute_Energy_Hessian() {
+        throw std::runtime_error("Hessian not implemented for this method.");
+    }
 
     /**
      * @brief Export the density matrix

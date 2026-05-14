@@ -21,7 +21,11 @@
 
 #pragma once
 
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
 #include <cuda_runtime.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <cstring>
@@ -32,7 +36,111 @@
 
 #include "utils.hpp" // THROW_EXCEPTION
 
+// Forward declaration for gpu_available() — avoids circular include with gpu_manager.hpp
+namespace gansu::gpu { bool gpu_available(); }
+
+/**
+ * @brief Safe memcpy that works in both GPU and CPU modes.
+ *
+ * When GPU is not available, device_ptr is actually a host pointer (from calloc),
+ * so CUDA's cudaMemcpy would fail. This transparently falls back to std::memcpy.
+ *
+ * All code should call cudaMemcpy as usual — the macro below redirects it here
+ * so no source changes are needed in individual .cu files.
+ */
+namespace gansu::detail {
+    // Store pointers to the real CUDA functions before macro override.
+    // In CPU-only builds, these point to the stubs in cuda_compat.hpp.
+    inline auto real_cudaMemcpy = ::cudaMemcpy;
+    inline auto real_cudaMemcpyAsync = ::cudaMemcpyAsync;
+    inline auto real_cudaMemset = ::cudaMemset;
+}
+
+/**
+ * @brief Safe memcpy/memset that work in both GPU and CPU fallback modes.
+ *
+ * When GPU is not available, device_ptr is actually a host pointer (from calloc),
+ * so CUDA's cudaMemcpy would fail on those addresses. These wrappers transparently
+ * fall back to std::memcpy/std::memset.
+ *
+ * The macros below redirect all existing cudaMemcpy/cudaMemset calls through these
+ * wrappers, so no per-file source changes are needed.
+ */
+inline cudaError_t gansu_memcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind = cudaMemcpyDefault) {
+    if (gansu::gpu::gpu_available()) {
+        return gansu::detail::real_cudaMemcpy(dst, src, count, kind);
+    } else {
+        std::memcpy(dst, src, count);
+        return cudaSuccess;
+    }
+}
+
+inline cudaError_t gansu_memcpy_async(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream) {
+    if (gansu::gpu::gpu_available()) {
+        return gansu::detail::real_cudaMemcpyAsync(dst, src, count, kind, stream);
+    } else {
+        std::memcpy(dst, src, count);
+        return cudaSuccess;
+    }
+}
+
+inline cudaError_t gansu_memset(void* ptr, int value, size_t count) {
+    if (gansu::gpu::gpu_available()) {
+        return gansu::detail::real_cudaMemset(ptr, value, count);
+    } else {
+        std::memset(ptr, value, count);
+        return cudaSuccess;
+    }
+}
+
+inline cudaError_t gansu_memGetInfo(size_t* free, size_t* total) {
+    if (gansu::gpu::gpu_available()) {
+        return gansu::detail::real_cudaMemcpy ? // just a non-null check to use real CUDA
+            ::cudaMemGetInfo(free, total) : cudaSuccess;
+    }
+    // CPU mode: report large available memory (no GPU memory limit)
+    if (free)  *free  = (size_t)64 * 1024 * 1024 * 1024; // 64 GB
+    if (total) *total = (size_t)64 * 1024 * 1024 * 1024;
+    return cudaSuccess;
+}
+
+// Override CUDA memory functions globally so all existing code is safe in CPU mode.
+// real_cudaMemcpy etc. captured above still point to the originals.
+#define cudaMemcpy gansu_memcpy
+#define cudaMemcpyAsync gansu_memcpy_async
+#define cudaMemset gansu_memset
+#define cudaMemGetInfo gansu_memGetInfo
+
 namespace gansu{
+
+
+/**
+ * @brief Global (type-independent) GPU memory tracker.
+ *
+ * CudaMemoryManager<T> tracks memory per type T, so allocations of different types
+ * (e.g., unsigned long long vs double) are counted separately. This global tracker
+ * aggregates all allocations regardless of type to report correct total/peak memory.
+ */
+struct GlobalGpuMemoryTracker {
+    inline static size_t current_bytes_ = 0;
+    inline static size_t total_bytes_ = 0;
+    inline static size_t peak_bytes_ = 0;
+    inline static std::mutex mutex_;
+
+    static void track_allocation(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_bytes_ += bytes;
+        total_bytes_ += bytes;
+        if (current_bytes_ > peak_bytes_) peak_bytes_ = current_bytes_;
+    }
+    static void track_deallocation(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_bytes_ >= bytes) current_bytes_ -= bytes;
+    }
+    static size_t get_current() { std::lock_guard<std::mutex> lock(mutex_); return current_bytes_; }
+    static size_t get_peak() { std::lock_guard<std::mutex> lock(mutex_); return peak_bytes_; }
+    static size_t get_total() { std::lock_guard<std::mutex> lock(mutex_); return total_bytes_; }
+};
 
 
 /**
@@ -76,14 +184,23 @@ public:
      * Frees the allocated device and host memory if they exist and updates statistics.
      */
     virtual ~CudaMemoryManager() {
-        if (device_ptr_) {
-            cudaFree(device_ptr_);
-            // Update memory statistics
-            track_deallocation(device_bytes_);
+        if (gpu::gpu_available()) {
+            if (device_ptr_) {
+                cudaFree(device_ptr_);
+                track_deallocation(device_bytes_);
+            }
+            if (host_ptr_) {
+                cudaFreeHost(host_ptr_);
+            }
+        } else {
+            // CPU mode: device_ptr_ == host_ptr_, free once
+            if (host_ptr_) {
+                std::free(host_ptr_);
+            }
+            // Don't free device_ptr_ separately (same pointer)
         }
-        if (host_ptr_) {
-            cudaFreeHost(host_ptr_);
-        }
+        device_ptr_ = nullptr;
+        host_ptr_ = nullptr;
     }
 
     /**
@@ -143,12 +260,11 @@ public:
      * Prints current, total, and peak device memory usage.
      */
     static void report_memory_statistics() {
-        std::lock_guard<std::mutex> lock(memory_stats_mutex_);
         std::cout << std::endl;
         std::cout << "[Device Memory Statistics]" << std::endl;
-        std::cout << "Current allocated: " << format_bytes(current_allocated_bytes_) << std::endl;
-        std::cout << "Total allocated: " << format_bytes(total_allocated_bytes_) << std::endl;
-        std::cout << "Peak usage: " << format_bytes(peak_allocated_bytes_) << std::endl;
+        std::cout << "Current allocated: " << format_bytes(GlobalGpuMemoryTracker::get_current()) << std::endl;
+        std::cout << "Total allocated: " << format_bytes(GlobalGpuMemoryTracker::get_total()) << std::endl;
+        std::cout << "Peak usage: " << format_bytes(GlobalGpuMemoryTracker::get_peak()) << std::endl;
     }
 
     /**
@@ -186,8 +302,7 @@ public:
      * @return Peak allocated bytes.
      */
     static size_t get_peak_allocated_bytes() {
-        std::lock_guard<std::mutex> lock(memory_stats_mutex_);
-        return peak_allocated_bytes_;
+        return GlobalGpuMemoryTracker::get_peak();
     }
 
     /**
@@ -201,6 +316,7 @@ public:
         if (current_allocated_bytes_ > peak_allocated_bytes_) {
             peak_allocated_bytes_ = current_allocated_bytes_;
         }
+        GlobalGpuMemoryTracker::track_allocation(bytes);
     }
 
     /**
@@ -212,6 +328,7 @@ public:
         if (current_allocated_bytes_ >= bytes) {
             current_allocated_bytes_ -= bytes;
         }
+        GlobalGpuMemoryTracker::track_deallocation(bytes);
     }
 
     /**
@@ -254,6 +371,20 @@ public:
     }
 
     void allocate() override {
+        if (!gpu::gpu_available()) {
+            // CPU mode: single allocation, device_ptr == host_ptr
+            this->host_bytes_ = this->size_ * sizeof(T);
+            this->device_bytes_ = this->host_bytes_;
+            this->host_ptr_ = static_cast<T*>(std::calloc(this->size_, sizeof(T)));
+            if (!this->host_ptr_) {
+                THROW_EXCEPTION("Failed to allocate host memory (CPU mode)");
+            }
+            this->device_ptr_ = this->host_ptr_; // Same pointer
+            this->track_allocation(this->device_bytes_);
+            return;
+        }
+
+        // GPU mode: separate host and device allocations
         cudaError_t err;
 
         if (allocate_host_memory_in_advance) {
@@ -287,6 +418,7 @@ public:
     }
 
     void toDevice() override {
+        if (!gpu::gpu_available()) return; // CPU mode: no-op (same pointer)
         if (!this->device_ptr_) {
             allocate();
         }
@@ -296,6 +428,7 @@ public:
     }
 
     void toHost() override {
+        if (!gpu::gpu_available()) return; // CPU mode: no-op (same pointer)
         if (!this->host_ptr_) {
             this->host_bytes_ = this->size_ * sizeof(T);
             cudaError_t err = cudaMallocHost(&this->host_ptr_, this->host_bytes_);
@@ -729,6 +862,18 @@ inline std::mutex g_allocated_memory_map_mutex;
  */
 template<typename T>
 inline cudaError_t tracked_cudaMalloc(T** ptr, size_t size) {
+    if (!gpu::gpu_available()) {
+        // CPU mode: use calloc (zero-initialized, matching cudaMemset behavior)
+        *ptr = static_cast<T*>(std::calloc(1, size));
+        if (!*ptr) {
+            throw std::runtime_error("tracked_cudaMalloc: CPU calloc failed (size=" + std::to_string(size) + ")");
+        }
+        { std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
+          g_allocated_memory_map[*ptr] = size; }
+        CudaMemoryManager<T>::track_allocation(size);
+        return cudaSuccess;
+    }
+
     cudaError_t err = cudaMalloc(reinterpret_cast<void**>(ptr), size);
 
     if (err == cudaSuccess) {
@@ -744,12 +889,13 @@ inline cudaError_t tracked_cudaMalloc(T** ptr, size_t size) {
         // Update memory statistics
         CudaMemoryManager<T>::track_allocation(size);
     } else {
-        // Print detailed error message with current memory statistics
-        size_t current_mem = CudaMemoryManager<T>::get_current_allocated_bytes();
-        std::cerr << "tracked_cudaMalloc failed: " << cudaGetErrorString(err) << "\n"
-                  << "  Attempted to allocate: " << CudaMemoryManager<T>::format_bytes(size) << "\n"
-                  << "  Current allocated:     " << CudaMemoryManager<T>::format_bytes(current_mem) << "\n"
-                  << "  Total would be:        " << CudaMemoryManager<T>::format_bytes(current_mem + size) << std::endl;
+        size_t current_mem = GlobalGpuMemoryTracker::get_current();
+        std::ostringstream oss;
+        oss << "tracked_cudaMalloc failed: " << cudaGetErrorString(err) << "\n"
+            << "  Attempted to allocate: " << CudaMemoryManager<T>::format_bytes(size) << "\n"
+            << "  Current allocated (global): " << CudaMemoryManager<T>::format_bytes(current_mem) << "\n"
+            << "  Total would be:             " << CudaMemoryManager<T>::format_bytes(current_mem + size);
+        throw std::runtime_error(oss.str());
     }
 
     return err;
@@ -780,15 +926,18 @@ inline cudaError_t tracked_cudaFree(void* ptr) {
         }
     }
 
-    // Free the memory
-    cudaError_t err = cudaFree(ptr);
-
-    // Update statistics if free was successful and size was tracked
-    if (err == cudaSuccess && size > 0) {
-        CudaMemoryManager<double>::track_deallocation(size);
+    if (!gpu::gpu_available()) {
+        // CPU mode: memory was allocated with calloc
+        std::free(ptr);
+    } else {
+        cudaFree(ptr);
     }
 
-    return err;
+    if (size > 0) {
+        GlobalGpuMemoryTracker::track_deallocation(size);
+    }
+
+    return cudaSuccess;
 }
 
 /**
@@ -805,24 +954,29 @@ inline cudaError_t tracked_cudaFree(void* ptr) {
  */
 template<typename T>
 inline cudaError_t tracked_cudaMallocAsync(T** ptr, size_t size, cudaStream_t stream) {
+    if (!gpu::gpu_available()) {
+        *ptr = static_cast<T*>(std::calloc(1, size));
+        if (!*ptr) throw std::runtime_error("tracked_cudaMallocAsync: CPU calloc failed");
+        { std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
+          g_allocated_memory_map[*ptr] = size; }
+        CudaMemoryManager<T>::track_allocation(size);
+        return cudaSuccess;
+    }
+
     cudaError_t err = cudaMallocAsync(reinterpret_cast<void**>(ptr), size, stream);
 
     if (err == cudaSuccess) {
-        // Track allocation in map
         {
             std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
             g_allocated_memory_map[*ptr] = size;
         }
-
-        // Update memory statistics
         CudaMemoryManager<T>::track_allocation(size);
     } else {
-        // Print detailed error message with current memory statistics
-        size_t current_mem = CudaMemoryManager<T>::get_current_allocated_bytes();
+        size_t current_mem = GlobalGpuMemoryTracker::get_current();
         std::cerr << "tracked_cudaMallocAsync failed: " << cudaGetErrorString(err) << "\n"
                   << "  Attempted to allocate: " << CudaMemoryManager<T>::format_bytes(size) << "\n"
-                  << "  Current allocated:     " << CudaMemoryManager<T>::format_bytes(current_mem) << "\n"
-                  << "  Total would be:        " << CudaMemoryManager<T>::format_bytes(current_mem + size) << std::endl;
+                  << "  Current allocated (global): " << CudaMemoryManager<T>::format_bytes(current_mem) << "\n"
+                  << "  Total would be:             " << CudaMemoryManager<T>::format_bytes(current_mem + size) << std::endl;
     }
 
     return err;
@@ -843,7 +997,6 @@ inline cudaError_t tracked_cudaFreeAsync(void* ptr, cudaStream_t stream) {
         return cudaSuccess;
     }
 
-    // Get the size of the allocation
     size_t size = 0;
     {
         std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
@@ -854,15 +1007,17 @@ inline cudaError_t tracked_cudaFreeAsync(void* ptr, cudaStream_t stream) {
         }
     }
 
-    // Free the memory asynchronously
-    cudaError_t err = cudaFreeAsync(ptr, stream);
-
-    // Update statistics if free was successful and size was tracked
-    if (err == cudaSuccess && size > 0) {
-        CudaMemoryManager<double>::track_deallocation(size);
+    if (!gpu::gpu_available()) {
+        std::free(ptr);
+    } else {
+        cudaFreeAsync(ptr, stream);
     }
 
-    return err;
+    if (size > 0) {
+        GlobalGpuMemoryTracker::track_deallocation(size);
+    }
+
+    return cudaSuccess;
 }
 
 

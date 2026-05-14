@@ -22,8 +22,16 @@ enum class PostHFMethod {
     MP2,
     MP3,
     MP4,
+    CC2,
     CCSD,
-    CCSD_T
+    CCSD_T,
+    CCSD_DENSITY,  // CCSD + Lambda + 1-RDM (DMET / property analysis)
+    CIS,
+    ADC2,
+    ADC2X,
+    EOM_MP2,
+    EOM_CC2,
+    EOM_CCSD
 };
 
 } // namespace gansu
