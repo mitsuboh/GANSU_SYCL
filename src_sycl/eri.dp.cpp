@@ -15,10 +15,75 @@
 
 #include <oneapi/dpl/execution>
 #include <oneapi/dpl/algorithm>
+#include <oneapi/dpl/iterator>
+#include <oneapi/mkl.hpp>
+#include <oneapi/mkl/lapack.hpp>
 #include <sycl/sycl.hpp>
 #include "eri.hpp"
 #include "utils_cuda.hpp"
-//#include "device_host_memory.hpp"
+#include "device_host_memory.hpp"
+#include "rys_eri.hpp"
+#include "gpu_kernels.hpp"
+#include "gpu_hash_table.syh"
+#include "gpu_manager.hpp"
+#include "ao2mo.syh"
+#include <cassert>
+#ifndef GANSU_CPU_ONLY
+//#include <thrust/device_ptr.h>
+//#include <thrust/sort.h>
+//#include <thrust/copy.h>
+//#include <thrust/count.h>
+//#include <thrust/reduce.h>
+//#include <thrust/iterator/counting_iterator.h>
+//#include <thrust/iterator/zip_iterator.h>
+//#include <thrust/tuple.h>
+#else
+#include <algorithm>
+#include <numeric>
+
+// CPU replacement for thrust::sort_by_key (descending order)
+template <typename KeyT, typename ValueT>
+void cpu_sort_by_key_descending(KeyT* keys, ValueT* values, size_t count) {
+    std::vector<size_t> indices(count);
+    std::iota(indices.begin(), indices.end(), 0);
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return keys[a] > keys[b];
+    });
+    std::vector<KeyT> sorted_keys(count);
+    std::vector<ValueT> sorted_values(count);
+    for (size_t i = 0; i < count; i++) {
+        sorted_keys[i] = keys[indices[i]];
+        sorted_values[i] = values[indices[i]];
+    }
+    std::copy(sorted_keys.begin(), sorted_keys.end(), keys);
+    std::copy(sorted_values.begin(), sorted_values.end(), values);
+}
+
+// CPU replacement for thrust::sort_by_key (ascending, using operator<)
+template <typename KeyT, typename ValueT>
+void cpu_sort_by_key_ascending(KeyT* keys, ValueT* values, size_t count) {
+    std::vector<size_t> indices(count);
+    std::iota(indices.begin(), indices.end(), 0);
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return keys[a] < keys[b];
+    });
+    std::vector<KeyT> sorted_keys(count);
+    std::vector<ValueT> sorted_values(count);
+    for (size_t i = 0; i < count; i++) {
+        sorted_keys[i] = keys[indices[i]];
+        sorted_values[i] = values[indices[i]];
+    }
+    std::copy(sorted_keys.begin(), sorted_keys.end(), keys);
+    std::copy(sorted_values.begin(), sorted_values.end(), values);
+}
+#endif
+
+struct HashKeyIsNonEmpty {
+    bool operator()(unsigned long long key) const {
+        return key != 0xFFFFFFFFFFFFFFFFULL;
+    }
+};
+
 
 namespace gansu{
 
@@ -185,7 +250,250 @@ ERI_RI::ERI_RI(const HF& hf, const Molecular& auxiliary_molecular):
     // to device memory
     auxiliary_primitive_shells_.toDevice();
     auxiliary_cgto_normalization_factors_.toDevice();
-    std::cout << "get_hasMatrixC: " << hf_.get_hasMatrixC() << std::endl;
+}
+
+ERI_RI::~ERI_RI() {
+    if (d_eri_reconstructed_) tracked_syclFree(d_eri_reconstructed_);
+}
+
+void ERI_RI::reconstruct_ao_eri() {
+    if (eri_reconstructed_) return;
+
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const size_t nao2 = (size_t)num_basis_ * num_basis_;
+    const size_t required_bytes = nao2 * nao2 * sizeof(real_t);
+    const size_t required_elements = nao2 * nao2;
+
+    // Memory check
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, workq);
+    if (required_bytes > free_mem * 8 / 10) {
+        THROW_EXCEPTION("Not enough GPU memory to reconstruct AO ERI from RI. "
+            "Required: " + std::to_string(required_bytes / (1024*1024)) + " MB, "
+            "Available: " + std::to_string(free_mem / (1024*1024)) + " MB. "
+            "Use stored ERI method for post-HF on this system.");
+    }
+
+    d_eri_reconstructed_ = tracked_syclMalloc<real_t>(required_elements, workq);
+
+    // ERI[nao^2 x nao^2] = B^T * B  where B is (naux x nao^2) row-major
+    // cuBLAS column-major: B_cm is (nao^2 x naux), so ERI_cm = B_cm * B_cm^T
+    const double alpha = 1.0, beta = 0.0;
+    real_t* B = intermediate_matrix_B_.device_ptr();
+    real_t* ERI = d_eri_reconstructed_;
+    oneapi::mkl::blas::column_major::gemm(workq,
+        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+        nao2, nao2, num_auxiliary_basis_,
+        alpha,
+        B, nao2,
+        B, nao2,
+        beta,
+        ERI, nao2);
+    workq.wait_and_throw(); 
+
+    eri_reconstructed_ = true;
+
+    if (hf_.get_verbose()) {
+        std::cout << "[RI] Reconstructed AO ERI: " << nao2 << " x " << nao2
+                  << " (" << required_bytes / (1024*1024) << " MB)" << std::endl;
+    }
+}
+
+// ============================================================
+// ERI base class default implementations
+// ============================================================
+
+real_t* ERI::build_mo_eri(const real_t* d_C, int nmo) const {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const real_t* d_eri_ao = get_eri_matrix_device();
+    if (!d_eri_ao) {
+        THROW_EXCEPTION("build_mo_eri: no AO ERI available for this ERI method.");
+    }
+    const size_t n4 = (size_t)nmo * nmo * nmo * nmo;
+    real_t* d_eri_work = tracked_syclMalloc<real_t>(n4, workq);
+    real_t* d_eri_mo = tracked_syclMalloc<real_t>(n4, workq);
+    workq.memcpy(d_eri_work, d_eri_ao, n4 * sizeof(real_t)).wait();
+    transform_eri_ao2mo_dgemm_full(workq, d_eri_work, d_eri_mo, d_C, nmo);
+    tracked_syclFree(d_eri_work);
+    return d_eri_mo;
+}
+
+void ERI::compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const real_t* d_eri_ao = get_eri_matrix_device();
+    if (!d_eri_ao) {
+        THROW_EXCEPTION("compute_jk_response: no AO ERI available for this ERI method.");
+    }
+    real_t* d_zero = tracked_syclMalloc<real_t>((size_t)nao * nao, workq);
+    workq.memset(d_zero, 0, (size_t)nao * nao * sizeof(real_t));
+    // computeFockMatrix_RHF computes F = H + 2J - K. With H=0, output = 2J - K.
+    gpu::computeFockMatrix_RHF(d_D, d_zero, d_eri_ao, d_G, nao);
+    tracked_syclFree(d_zero);
+}
+
+// ============================================================
+// ERI_RI implementations
+// ============================================================
+
+const real_t* ERI_RI::get_eri_matrix_device() const {
+    if (!eri_reconstructed_) {
+        const_cast<ERI_RI*>(this)->reconstruct_ao_eri();
+    }
+    return d_eri_reconstructed_;
+}
+
+void ERI_RI::compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const {
+    // Use RI B-matrix based Fock build: no AO ERI reconstruction needed.
+    // Allocate temporary buffers locally (CPHF is called infrequently).
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const size_t nao2 = (size_t)nao * nao;
+    real_t* d_zero = tracked_syclMalloc<real_t>(nao2, workq);
+    real_t* d_J = tracked_syclMalloc<real_t>(nao2, workq);
+    real_t* d_K = tracked_syclMalloc<real_t>(nao2, workq);
+    real_t* d_W = tracked_syclMalloc<real_t>(num_auxiliary_basis_, workq);
+    real_t* d_T = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * nao2, workq);
+    real_t* d_V = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * nao2, workq);
+    workq.memset(d_zero, 0, nao2 * sizeof(real_t));
+
+    gpu::computeFockMatrix_RI_RHF_with_density_matrix(
+        d_D, d_zero, intermediate_matrix_B_.device_ptr(),
+        d_G, num_basis_, num_auxiliary_basis_,
+        d_J, d_K, d_W, d_T, d_V);
+
+    tracked_syclFree(d_zero);
+    tracked_syclFree(d_J);
+    tracked_syclFree(d_K);
+    tracked_syclFree(d_W);
+    tracked_syclFree(d_T);
+    tracked_syclFree(d_V);
+}
+
+real_t* ERI_RI::build_mo_eri(const real_t* d_C, int nmo) const {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    // Build MO ERI directly: B(Q,μν) → B_mo(Q,pq) → (pq|rs) = B_mo^T B_mo
+    // Avoids the nao⁴ AO ERI intermediate.
+    //
+    // Step 1: Right half-transform  B(Q,μ,ν) · C(ν,q) → B_tmp(Q,μ,q)
+    // Step 2: Left half-transform   C(μ,p)^T · B_tmp(Q,μ,q) → B_mo(Q,p,q)
+    // Step 3: MO ERI = B_mo^T · B_mo
+    //
+    // B layout: row-major (naux, nao, nao) → cuBLAS sees column-major (nao, nao*naux)
+    // C layout: row-major (nao, nmo) → cuBLAS sees column-major (nmo, nao)
+
+    const int nao = num_basis_;
+    const int naux = num_auxiliary_basis_;
+    const size_t nmo2 = (size_t)nmo * nmo;
+
+//    cublasHandle_t handle = gpu::GPUHandle::cublas();
+    const double alpha = 1.0, beta = 0.0;
+
+    // Allocate workspace: B_tmp (naux * nao * nmo)
+    real_t* d_B_tmp = tracked_syclMalloc<real_t>((size_t)naux * nao * nmo, workq);
+
+    // Step 1: Right half-transform (batched over Q slices)
+    // For each Q: B_tmp(Q, μ, q) = Σ_ν B(Q, μ, ν) · C(ν, q)
+    // Treat as single DGEMM: B is (naux*nao, nao), C is (nao, nmo)
+    // Result: B_tmp is (naux*nao, nmo)
+    // cuBLAS col-major: C_cm(nmo,nao) * B_cm(nao, naux*nao) → impossible directly
+    // Instead: B_tmp = B · C in row-major = C^T · B^T in col-major
+    // Actually simpler: treat as batched with naux*nao rows
+    oneapi::mkl::blas::column_major::gemm(workq,
+        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+        nmo, static_cast<std::int64_t>(naux) * nao,
+        nao, alpha,
+        d_C, nmo,           // C is (nao, nmo) row-major → col-major (nmo, nao)
+        intermediate_matrix_B_.device_ptr(), nao,  // B is (naux*nao, nao) row-major → col-major (nao, naux*nao)
+        beta,
+        d_B_tmp, nmo);       // result (naux*nao, nmo) row-major → col-major (nmo, naux*nao)
+
+    // Step 2: Left half-transform
+    // For each Q: B_mo(Q, p, q) = Σ_μ C(μ, p) · B_tmp(Q, μ, q)
+    // B_tmp is (naux, nao, nmo) → treat as naux*nmo columns of length nao
+    // B_mo  is (naux, nmo, nmo) → treat as naux*nmo columns of length nmo
+    //
+    // We need to transpose B_tmp from (naux*nao, nmo) to (nmo, naux*nao)
+    // then multiply C^T · B_tmp_reshaped. But this is complex.
+    //
+    // Alternative: use the transposed approach.
+    // B_tmp is stored as (Q*nao+μ, q) in row-major, i.e., (nmo, naux*nao) in col-major.
+    // We want B_mo(Q*nmo+p, q) = Σ_μ C(μ,p) B_tmp(Q*nao+μ, q)
+    //
+    // For fixed q: B_mo(:,q) = [C^T ⊗ I_naux] B_tmp(:,q) ... this needs a reshape.
+    //
+    // Simplest: transpose B_tmp to get B_tmp2(Q, q, μ) then multiply by C
+    // B_tmp2(naux*nmo, nao) then B_mo2 = B_tmp2 · C → (naux*nmo, nmo)
+
+    real_t* d_B_tmp2 = tracked_syclMalloc<real_t>((size_t)naux * nao * nmo, workq);
+
+    // Transpose: for each Q, transpose (nao, nmo) → (nmo, nao)
+    // B_tmp[Q*nao*nmo + μ*nmo + q] → B_tmp2[Q*nmo*nao + q*nao + μ]
+    // Use cublasDgeam for batch transpose
+    // cublasDgeam の代わりに、自前 transpose カーネル
+    for (int Q = 0; Q < naux; Q++) {
+        real_t* src = d_B_tmp  + (size_t)Q * nao * nmo;
+        real_t* dst = d_B_tmp2 + (size_t)Q * nmo * nao;
+        workq.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::range<2>(nao, nmo),
+                [=](sycl::id<2> idx) {
+                    int mu = idx[0];
+                    int q  = idx[1];
+                    dst[q * nao + mu] = src[mu * nmo + q];
+                });
+        });
+    }
+    workq.wait();
+//    for (int Q = 0; Q < naux; Q++) {
+//        cublasDgeam(handle,
+//            CUBLAS_OP_T, CUBLAS_OP_N,
+//            nao, nmo,
+//            &alpha,
+//            d_B_tmp + (size_t)Q * nao * nmo, nmo,  // col-major (nmo, nao) → transpose to (nao, nmo)
+//            &beta,
+//            nullptr, nao,
+//            d_B_tmp2 + (size_t)Q * nmo * nao, nao); // result (nao, nmo) in col-major
+//    }
+
+    tracked_syclFree(d_B_tmp);
+
+    // Now B_tmp2 is (naux*nmo, nao) in row-major = (nao, naux*nmo) in col-major
+    // Step 2 DGEMM: B_mo = B_tmp2 · C → (naux*nmo, nmo) in row-major
+    real_t* d_B_mo = tracked_syclMalloc<real_t>((size_t)naux * nmo2, workq);
+    oneapi::mkl::blas::column_major::gemm(workq,
+        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+        nmo, (std::int64_t)naux * nmo, nao,
+        alpha,
+        d_C, nmo,            // (nmo, nao) col-major
+        d_B_tmp2, nao,       // (nao, naux*nmo) col-major
+        beta,
+        d_B_mo, nmo);        // (nmo, naux*nmo) col-major = (naux*nmo, nmo) row-major
+    workq.wait();
+
+    tracked_syclFree(d_B_tmp2);
+
+    // Step 3: MO ERI = B_mo^T · B_mo
+    // B_mo is (naux, nmo²) row-major = (nmo², naux) col-major
+    // ERI = B_cm · B_cm^T = (nmo², naux) × (naux, nmo²) = (nmo², nmo²) col-major
+    real_t* d_eri_mo = tracked_syclMalloc<real_t>(nmo2 * nmo2, workq);
+    oneapi::mkl::blas::column_major::gemm(workq,
+        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+        nmo2, nmo2, naux,
+        alpha,
+        d_B_mo, nmo2,
+        d_B_mo, nmo2,
+        beta,
+        d_eri_mo, nmo2);
+    workq.wait();
+
+    tracked_syclFree(d_B_mo);
+
+    if (hf_.get_verbose()) {
+        std::cout << "[RI] Built MO ERI directly: " << nmo << "^4 = "
+                  << (nmo2 * nmo2 * sizeof(real_t)) / (1024*1024) << " MB"
+                  << " (skipped nao^4 = " << ((size_t)nao*nao*nao*nao*sizeof(real_t))/(1024*1024) << " MB)" << std::endl;
+    }
+
+    return d_eri_mo;
 }
 
 void ERI_RI::precomputation() {
@@ -224,12 +532,6 @@ void ERI_RI::precomputation() {
     for(int s0 = 0; s0 < shell_type_infos.size(); s0++){
         for(int s1 = s0; s1 < shell_type_infos.size(); s1++){
             const int num_blocks = (shell_pair_type_infos[pair_idx].count + threads_per_block - 1) / threads_per_block; // the number of blocks
-            /*
-            DPCT1049:83: The work-group size passed to the SYCL kernel may
-            exceed the limit. To get the device limit, query
-            info::device::max_work_group_size. Adjust the work-group size if
-            needed.
-            */
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto
                     d_primitive_shell_pair_indices_shell_pair_type_infos_pair_idx_start_index_ct0 =
@@ -250,6 +552,12 @@ void ERI_RI::precomputation() {
                     });
             });
 
+#ifdef GANSU_CPU_ONLY
+            cpu_sort_by_key_descending(
+                &schwarz_upper_bound_factors.device_ptr()[shell_pair_type_infos[pair_idx].start_index],
+                &d_primitive_shell_pair_indices[shell_pair_type_infos[pair_idx].start_index],
+                shell_pair_type_infos[pair_idx].count);
+#else
             real_t* keys_begin =
                 &schwarz_upper_bound_factors.device_ptr()
                     [shell_pair_type_infos[pair_idx].start_index];
@@ -273,6 +581,7 @@ void ERI_RI::precomputation() {
                   [](const auto& a, const auto& b) {
                       return std::get<0>(a) > std::get<0>(b);
             });
+#endif
 
             pair_idx++;
         }
@@ -290,6 +599,12 @@ void ERI_RI::precomputation() {
     );
 
     for (const auto &s : auxiliary_shell_type_infos_) {
+#ifdef GANSU_CPU_ONLY
+        cpu_sort_by_key_descending(
+            &auxiliary_schwarz_upper_bound_factors.device_ptr()[s.start_index],
+            &auxiliary_primitive_shells_.device_ptr()[s.start_index],
+            s.count);
+#else
         real_t *keys_begin = auxiliary_schwarz_upper_bound_factors.device_ptr() + s.start_index;
         real_t *keys_end   = keys_begin + s.count;
 
@@ -303,9 +618,13 @@ void ERI_RI::precomputation() {
             values_begin,
             std::greater<real_t>()  // or custom lambda
         );
+#endif
     }
 
 
+    // Zero-initialize B matrix before computation (defensive: prevent stale GPU memory)
+    q_ct1.memset(intermediate_matrix_B_.device_ptr(), 0,
+               (size_t)num_auxiliary_basis_ * num_basis_ * num_basis_ * sizeof(real_t));
 
     gpu::compute_RI_IntermediateMatrixB(
         shell_type_infos, 
@@ -327,6 +646,7 @@ void ERI_RI::precomputation() {
         );
 
 //    tracked_syclFree(d_primitive_shell_pair_indices);
+    q_ct1.wait();
     sycl::free(d_primitive_shell_pair_indices, q_ct1);
     /*
     if(1){
@@ -381,6 +701,69 @@ ERI_Direct::~ERI_Direct() {
         sycl::free(fock_matrix_replicas_, q_ct1);
         fock_matrix_replicas_ = nullptr;
     }
+    if (d_eri_reconstructed_) tracked_syclFree(d_eri_reconstructed_);
+}
+
+void ERI_Direct::reconstruct_ao_eri() {
+    if (eri_reconstructed_) return;
+
+    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+    const size_t nao2 = (size_t)num_basis_ * num_basis_;
+    const size_t required_bytes = nao2 * nao2 * sizeof(real_t);
+
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, q_ct1);
+    if (required_bytes > free_mem * 8 / 10) {
+        THROW_EXCEPTION("Not enough GPU memory to reconstruct AO ERI from Direct SCF. "
+            "Required: " + std::to_string(required_bytes / (1024*1024)) + " MB, "
+            "Available: " + std::to_string(free_mem / (1024*1024)) + " MB.");
+    }
+
+    d_eri_reconstructed_ = tracked_syclMalloc<real_t>(nao2 * nao2, q_ct1);
+
+    const auto& shell_type_infos = hf_.get_shell_type_infos();
+    const auto& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
+
+    // Recompute unsorted Schwarz factors — Direct SCF's schwarz_upper_bound_factors
+    // have been reordered by thrust::sort_by_key in precomputation(), so they cannot
+    // be used for computeERIMatrix which expects the original shell-pair ordering.
+    DeviceHostMemory<real_t> schwarz_unsorted(hf_.get_num_primitive_shell_pairs());
+    gpu::computeSchwarzUpperBounds(
+        shell_type_infos,
+        shell_pair_type_infos,
+        hf_.get_primitive_shells().device_ptr(),
+        hf_.get_boys_grid().device_ptr(),
+        hf_.get_cgto_normalization_factors().device_ptr(),
+        schwarz_unsorted.device_ptr(),
+        false
+    );
+
+    gpu::computeERIMatrix(
+        shell_type_infos,
+        shell_pair_type_infos,
+        hf_.get_primitive_shells().device_ptr(),
+        hf_.get_boys_grid().device_ptr(),
+        hf_.get_cgto_normalization_factors().device_ptr(),
+        d_eri_reconstructed_,
+        schwarz_unsorted.device_ptr(),
+        hf_.get_schwarz_screening_threshold(),
+        num_basis_,
+        hf_.get_verbose()
+    );
+
+    eri_reconstructed_ = true;
+
+    if (hf_.get_verbose()) {
+        std::cout << "[Direct] Reconstructed AO ERI: " << nao2 << " x " << nao2
+                  << " (" << required_bytes / (1024*1024) << " MB)" << std::endl;
+    }
+}
+
+const real_t* ERI_Direct::get_eri_matrix_device() const {
+    if (!eri_reconstructed_) {
+        const_cast<ERI_Direct*>(this)->reconstruct_ao_eri();
+    }
+    return d_eri_reconstructed_;
 }
 
 void ERI_Direct::precomputation() {
@@ -480,7 +863,12 @@ void ERI_Direct::precomputation() {
                             shell_t_i_s1_start);
                     });
             });
-
+#ifdef GANSU_CPU_ONLY
+            cpu_sort_by_key_descending(
+                &schwarz_upper_bound_factors.device_ptr()[shell_pair_type_infos[pair_idx].start_index],
+                &d_primitive_shell_pair_indices[shell_pair_type_infos[pair_idx].start_index],
+                shell_pair_type_infos[pair_idx].count);
+#else
             real_t* keys_begin =
                 schwarz_upper_bound_factors.device_ptr() +
                     shell_pair_type_infos[pair_idx].start_index;
@@ -496,43 +884,84 @@ void ERI_Direct::precomputation() {
                 values_begin,
                 std::greater<real_t>()
             );
-
-/*
-            dpct::device_pointer<real_t> keys_begin(
-                &schwarz_upper_bound_factors.device_ptr()
-                     [shell_pair_type_infos[pair_idx].start_index]);
-            dpct::device_pointer<real_t> keys_end(
-                &schwarz_upper_bound_factors.device_ptr()
-                     [shell_pair_type_infos[pair_idx].start_index] +
-                shell_pair_type_infos[pair_idx].count);
-            dpct::device_pointer<sycl::int2> values_begin(
-                &d_primitive_shell_pair_indices[shell_pair_type_infos[pair_idx]
-                                                    .start_index]);
-            dpct::sort(oneapi::dpl::execution::make_device_policy(q_ct1),
-                       keys_begin, keys_end, values_begin,
-                       std::greater<real_t>());
-*/
-
+#endif
             pair_idx++;
         }
     q_ct1.wait_and_throw();
     }
-
-
-
-
-
-
-
-
 }
 
 
 ERI_Hash::ERI_Hash(const HF& hf):
     hf_(hf),
-    num_basis_(hf.get_num_basis())
+    num_basis_(hf.get_num_basis()),
+    d_coo_keys_(nullptr),
+    d_coo_values_(nullptr),
+    num_entries_(0),
+    d_hash_keys_(nullptr),
+    d_hash_values_(nullptr),
+    hash_capacity_mask_(0),
+    d_nonzero_indices_(nullptr),
+    num_nonzero_(0)
 {
-    // ここでHash memoryの初期化をおこなう
+}
+
+ERI_Hash::~ERI_Hash() {
+    if (d_coo_keys_) tracked_syclFree(d_coo_keys_);
+    if (d_coo_values_) tracked_syclFree(d_coo_values_);
+    if (d_hash_keys_) tracked_syclFree(d_hash_keys_);
+    if (d_hash_values_) tracked_syclFree(d_hash_values_);
+    if (d_nonzero_indices_) tracked_syclFree(d_nonzero_indices_);
+}
+
+void ERI_Hash::compute_jk_response(const real_t* d_D, real_t* d_G, int nao) const {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    // G = 2J[D] - K[D] = Fock(D, H=0) using Hash ERI
+    // Use Compact (COO) method — always available after precomputation
+    real_t* d_zero = tracked_syclMalloc<real_t>((size_t)nao * nao, workq);
+    workq.memset(d_zero, 0, (size_t)nao * nao * sizeof(real_t));
+    gpu::computeFockMatrix_Hash_RHF(d_D, d_zero,
+        d_coo_keys_, d_coo_values_, num_entries_,
+        d_G, nao, false);
+    tracked_syclFree(d_zero);
+}
+
+// Forward declaration of kernel in eri_stored.cu
+SYCL_EXTERNAL void hash_coo_to_dense_kernel(sycl::nd_item<1> item,
+    const unsigned long long* g_coo_keys, const double* g_coo_values,
+    size_t num_entries, double* g_eri_dense, int nao);
+
+real_t* ERI_Hash::build_mo_eri(const real_t* d_C, int nmo) const {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const size_t n4 = (size_t)nmo * nmo * nmo * nmo;
+
+    // Step 1: COO → dense AO ERI (O(nnz) expansion)
+    real_t* d_eri_work = tracked_syclMalloc<real_t>(n4, workq);
+    workq.memset(d_eri_work, 0, n4 * sizeof(real_t));
+    {
+        const int threads = 256;
+        const int blocks = ((int)num_entries_ + threads - 1) / threads;
+        workq.submit([&](sycl::handler& cgh) {
+            auto keys = d_coo_keys_;
+            auto values = d_coo_values_;
+            auto n = num_entries_;
+            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                 [=](sycl::nd_item<1> item) { 
+                 hash_coo_to_dense_kernel(item,
+                     keys, values, n,
+                     d_eri_work, nmo);
+        });
+        });
+        workq.wait();
+    }
+
+    // Step 2: AO → MO transform via DGEMM (same as Stored ERI)
+    real_t* d_eri_mo = tracked_syclMalloc<real_t>(n4, workq);
+    transform_eri_ao2mo_dgemm_full(workq, d_eri_work, d_eri_mo, d_C, nmo);
+    workq.wait();
+    tracked_syclFree(d_eri_work);
+
+    return d_eri_mo;
 }
 
 void ERI_Hash::precomputation() {
@@ -541,17 +970,140 @@ void ERI_Hash::precomputation() {
     const DeviceHostMemory<PrimitiveShell>& primitive_shells = hf_.get_primitive_shells();
     const DeviceHostMemory<real_t>& cgto_normalization_factors = hf_.get_cgto_normalization_factors();
     const DeviceHostMemory<real_t>& boys_grid = hf_.get_boys_grid();
+    const real_t schwarz_screening_threshold = hf_.get_schwarz_screening_threshold();
     const int verbose = hf_.get_verbose();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
+    // Compute Schwarz upper bounds
+    DeviceHostMemory<real_t> schwarz_upper_bound_factors(hf_.get_num_primitive_shell_pairs());
+    gpu::computeSchwarzUpperBounds(
+        shell_type_infos, shell_pair_type_infos,
+        primitive_shells.device_ptr(), boys_grid.device_ptr(),
+        cgto_normalization_factors.device_ptr(),
+        schwarz_upper_bound_factors.device_ptr(), verbose);
+
+    // === Phase 1: Allocate hash table ===
+    const size_t N = num_basis_;
+    const size_t num_pairs = N * (N + 1) / 2;
+    size_t estimated_entries = num_pairs * (num_pairs + 1) / 2;
+
+    // Hash table capacity: next power of 2, at least 2x estimated entries (load factor ~0.5)
+    size_t hash_capacity = 1;
+    while (hash_capacity < estimated_entries * 2) hash_capacity <<= 1;
+
+    // Cap by GPU memory
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, workq);
+    const size_t bytes_per_entry = sizeof(unsigned long long) + sizeof(real_t);
+    const size_t mem_cap_entries = (free_mem * 3 / 4) / bytes_per_entry;
+    size_t mem_cap_pow2 = 1;
+    while (mem_cap_pow2 * 2 <= mem_cap_entries) mem_cap_pow2 <<= 1;
+    if (hash_capacity > mem_cap_pow2) hash_capacity = mem_cap_pow2;
+
+    const size_t hash_capacity_mask = hash_capacity - 1;
+
+    // Allocate hash table
+    unsigned long long* d_hash_keys = tracked_syclMalloc<unsigned long long>(hash_capacity, workq);
+    real_t* d_hash_values = tracked_syclMalloc<real_t>(hash_capacity, workq);
+    workq.memset(d_hash_keys, 0xFF, hash_capacity * sizeof(unsigned long long));
+    workq.memset(d_hash_values, 0, hash_capacity * sizeof(real_t));
+
+    if (verbose) {
+        std::cout << "ERI Hash: capacity = " << hash_capacity << " entries ("
+                  << (hash_capacity * bytes_per_entry) / (1024*1024) << " MB)" << std::endl;
+    }
+
+    // === Phase 2: Compute ERIs into hash table ===
     gpu::constructERIHash(
-        shell_type_infos,
-        shell_pair_type_infos,
-        primitive_shells.device_ptr(), 
-        boys_grid.device_ptr(), 
-        cgto_normalization_factors.device_ptr(), 
-        // Hash memoryのポインタを渡す
-        verbose
-    );
+        shell_type_infos, shell_pair_type_infos,
+        primitive_shells.device_ptr(), boys_grid.device_ptr(),
+        cgto_normalization_factors.device_ptr(),
+        schwarz_upper_bound_factors.device_ptr(), schwarz_screening_threshold,
+        d_hash_keys, d_hash_values, hash_capacity_mask,
+        num_basis_, verbose);
+
+    // === Phase 3: Cleanup — remove near-zero entries ===
+    const real_t cleanup_threshold = 1e-15;
+    {
+        const int threads_per_block = 256;
+        const int num_blocks = (hash_capacity + threads_per_block - 1) / threads_per_block;
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+            [=](sycl::nd_item<1> item) {
+                gpu::cleanupHashTable_kernel(item,
+                    d_hash_keys, d_hash_values, hash_capacity, cleanup_threshold);
+        });
+        workq.wait_and_throw();
+    }
+
+    // === Phase 4: Collect non-empty entries (method-dependent) ===
+#ifdef GANSU_CPU_ONLY
+    size_t num_nonzero = 0;
+    for (size_t i = 0; i < hash_capacity; i++) {
+        if (HashKeyIsNonEmpty()(d_hash_keys[i])) num_nonzero++;
+    }
+#else
+    auto policy = oneapi::dpl::execution::make_device_policy(workq);
+    constexpr unsigned long long empty_key = gpu::EMPTY_KEY;
+#endif
+
+    // Count non-empty entries
+    size_t num_nonzero = oneapi::dpl::count_if(policy, d_hash_keys, d_hash_keys + hash_capacity, HashKeyIsNonEmpty());
+
+    // Keep hash table (needed for all methods including MP2 half-transform)
+    d_hash_keys_       = d_hash_keys;
+    d_hash_values_     = d_hash_values;
+    hash_capacity_mask_ = hash_capacity_mask;
+    num_nonzero_ = num_nonzero;  // Store for all methods (used by Indexed MP2 half-transform)
+
+    // Build all auxiliary data structures for SCF Fock and MP2 half-transform
+    // COO (Compact) — always built (needed for compute_jk_response and MP2 compact)
+    d_coo_keys_ = tracked_syclMalloc<unsigned long long>(num_nonzero, workq);
+    d_coo_values_ = tracked_syclMalloc<real_t>(num_nonzero, workq);
+#ifdef GANSU_CPU_ONLY
+    {
+        size_t write_pos = 0;
+        for (size_t i = 0; i < hash_capacity; i++) {
+            if (HashKeyIsNonEmpty()(d_hash_keys[i])) {
+                d_coo_keys_[write_pos] = d_hash_keys[i];
+                d_coo_values_[write_pos] = d_hash_values[i];
+                write_pos++;
+            }
+        }
+    }
+#else
+    {
+        auto zip_begin = oneapi::dpl::make_zip_iterator(d_hash_keys, d_hash_values);
+        auto zip_end = oneapi::dpl::make_zip_iterator(d_hash_keys + hash_capacity, d_hash_values + hash_capacity);
+        auto out_zip = oneapi::dpl::make_zip_iterator(d_coo_keys_, d_coo_values_);
+        oneapi::dpl::copy_if(policy, zip_begin, zip_end, out_zip,
+            [](const auto& t) {return std::get<0>(t) != empty_key;});
+    }
+#endif
+    num_entries_ = num_nonzero;
+
+    // Indexed — always built (needed for MP2 indexed half-transform)
+    d_nonzero_indices_ = tracked_syclMalloc<size_t>( num_nonzero, workq);
+#ifdef GANSU_CPU_ONLY
+    {
+        size_t write_pos = 0;
+        for (size_t i = 0; i < hash_capacity; i++) {
+            if (HashKeyIsNonEmpty()(d_hash_keys[i])) {
+                d_nonzero_indices_[write_pos++] = i;
+            }
+        }
+    }
+#else
+    {
+        auto count_begin = oneapi::dpl::counting_iterator<size_t>(0);
+        oneapi::dpl::copy_if(policy, count_begin, count_begin + hash_capacity, d_nonzero_indices_,
+            [=](size_t i) {return d_hash_keys[i] != empty_key;});
+    }
+#endif
+
+    if (verbose) {
+         std::cout << "ERI Hash: " << num_nonzero << " unique entries after cleanup ("
+                   << (num_nonzero * bytes_per_entry) / (1024 * 1024) << " MB)" << std::endl;
+    }
 }
 
 
@@ -670,6 +1222,12 @@ void ERI_RI_Direct::precomputation() {
         );
         
         // K計算用のshell-pair配列ソート
+#ifdef GANSU_CPU_ONLY
+        cpu_sort_by_key_ascending(
+            d_shell_pair_sorter_for_SAD_K_computation,
+            primitive_shell_pair_indices_for_SAD_K_computation.device_ptr(),
+            num_tasks);
+#else
         ShellPairSorter* keys_begin = d_shell_pair_sorter_for_SAD_K_computation;
         ShellPairSorter* keys_end   = keys_begin + num_tasks;
         size_t2* values_begin = primitive_shell_pair_indices_for_SAD_K_computation.device_ptr();
@@ -682,6 +1240,7 @@ void ERI_RI_Direct::precomputation() {
         thrust::sort_by_key(keys_begin, keys_end, values_begin);
 */        
 //            size_t2* d_pairs = primitive_shell_pair_indices.device_ptr() + start_index;
+#endif
 
             q_ct1.submit([&](sycl::handler& cgh) {
                 auto* schwarz_ptr = schwarz_upper_bound_factors_for_SAD_K_computation.device_ptr();
@@ -755,6 +1314,12 @@ void ERI_RI_Direct::precomputation() {
                 );
             });
 
+#ifdef GANSU_CPU_ONLY
+            cpu_sort_by_key_descending(
+                &schwarz_upper_bound_factors.device_ptr()[shell_pair_type_infos[pair_idx].start_index],
+                &primitive_shell_pair_indices.device_ptr()[shell_pair_type_infos[pair_idx].start_index],
+                shell_pair_type_infos[pair_idx].count);
+#else
             real_t* keys_begin = schwarz_upper_bound_factors.device_ptr() + start_index;
             real_t* keys_end = keys_begin + count;
 
@@ -767,6 +1332,7 @@ void ERI_RI_Direct::precomputation() {
                 values_begin,
                 std::greater<real_t>()
             );
+#endif
 
 /*
 
@@ -800,7 +1366,12 @@ void ERI_RI_Direct::precomputation() {
 
         const int count = s.count;
         if (count == 0) continue;
-
+#ifdef GANSU_CPU_ONLY
+        cpu_sort_by_key_descending(
+            &auxiliary_schwarz_upper_bound_factors.device_ptr()[s.start_index],
+            &auxiliary_primitive_shells_.device_ptr()[s.start_index],
+            s.count);
+#else
         real_t* keys_begin = auxiliary_schwarz_upper_bound_factors.device_ptr() + s.start_index;
         real_t* keys_end = keys_begin + count;
 
@@ -813,6 +1384,7 @@ void ERI_RI_Direct::precomputation() {
             values_begin,
             std::greater<real_t>()
         );
+#endif
     }
 
     q_ct1.wait();

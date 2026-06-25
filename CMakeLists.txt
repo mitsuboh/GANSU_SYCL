@@ -1,229 +1,154 @@
-#
+# 
 # GANSU: GPU Accelerated Numerical Simulation Utility
-#
+# 
 # Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
 # All rights reserved.
-#
+# 
 # This software is licensed under the BSD 3-Clause License.
 # You may obtain a copy of the license in the LICENSE file
 # located in the root directory of this source tree or at:
 # https://opensource.org/licenses/BSD-3-Clause
-#
+#  
 # SPDX-License-Identifier: BSD-3-Clause
-#
+# 
 cmake_minimum_required(VERSION 3.31)
+project(GANSU LANGUAGES CXX)
 
-# GPU support option (must be set before project())
-option(ENABLE_GPU "Build with CUDA GPU support" ON)
+option(ENABLE_GPU "Build with SYCL GPU support" ON)
+
+# SYCL を有効化
+#add_compile_options(-fsycl -g -O0)
+add_compile_options(-g -O0)
 
 if(ENABLE_GPU)
-    project(GANSU LANGUAGES CUDA CXX)
+    add_link_options(-fsycl)
 else()
-    project(GANSU LANGUAGES CXX)
+    add_compile_definitions(GANSU_CPU_ONLY)
 endif()
 
-
-# Enable PIC globally (required for shared library libgansu.so)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# --- Include directories ---
+include_directories(include_sycl /usr/include/eigen3)
 
 # Uncomment the following line if f- or g-orbital basis functions are present.
 # add_definitions(-DENABLE_F_INT1E)
 # add_definitions(-DENABLE_G_INT1E)
+# add_definitions(-DINT1E_MAX_L=4)
 
-# Uncomment the following line to enable to support D-type basis functions for RI approximations (density fitting)
-# Note: Build time will take several hours (5-6 hours)
-#
-# add_definitions(-DCOMPUTE_D_BASIS)
-
-# Uncomment the following line to enable to support G-type auxiliary basis functions for RI approximations (density fitting)
-# Note: Build time will take one day or more
-#
-# add_definitions(-DCOMPUTE_G_AUX)
+# --- 静的ライブラリ ---
+add_library(int1e STATIC src_sycl/int1e.dp.cpp)
+add_library(int2e STATIC src_sycl/int2e.dp.cpp)
+add_library(int2e_hash STATIC src_sycl/int2e_hash.dp.cpp)
+add_library(int2c2e STATIC src_sycl/int2c2e.dp.cpp)
+add_library(int3c2e STATIC src_sycl/int3c2e.dp.cpp)
+add_library(int2e_direct STATIC src_sycl/int2e_direct.dp.cpp)
+add_library(rys_eri STATIC src_sycl/rys_eri.dp.cpp)
+add_library(rys_eri_direct STATIC src_sycl/rys_eri_direct.dp.cpp)
+add_library(rys_eri_mp2 STATIC src_sycl/rys_eri_mp2.dp.cpp)
+add_library(rys_int3c2e STATIC src_sycl/rys_int3c2e.dp.cpp)
+add_library(rys_int2c2e STATIC src_sycl/rys_int2c2e.dp.cpp)
+add_library(grad_w STATIC src_sycl/grad/grad_w.dp.cpp)
+add_library(grad_s STATIC src_sycl/grad/grad_s.dp.cpp)
+add_library(grad_k STATIC src_sycl/grad/grad_k.dp.cpp)
+add_library(grad_v STATIC src_sycl/grad/grad_v.dp.cpp)
+add_library(grad_g STATIC src_sycl/grad/grad_g.dp.cpp)
+add_library(rys_grad_g STATIC src_sycl/grad/rys_grad_g.dp.cpp)
+add_library(rys_hessian_g STATIC src_sycl/grad/rys_hessian_g.dp.cpp)
+add_library(hessian_s STATIC src_sycl/grad/hessian_s.dp.cpp)
+add_library(hessian_k STATIC src_sycl/grad/hessian_k.dp.cpp)
+add_library(hessian_v STATIC src_sycl/grad/hessian_v.dp.cpp)
+add_library(hessian_w STATIC src_sycl/grad/hessian_w.dp.cpp)
 
 
 if(ENABLE_GPU)
-    # set compute capability
-    set(CMAKE_CUDA_ARCHITECTURES 80 86 90)
-    # Enable line info and debug info for CUDA when in Debug mode
-    set(CMAKE_CUDA_FLAGS_DEBUG "${CMAKE_CUDA_FLAGS_DEBUG} -G -lineinfo")
-    set(CMAKE_CUDA_STANDARD 17)
-    # --- Suppress Eigen/CUDA interop warnings ---
-    # Eigen headers included from .cu files (for the CPU fallback paths) trigger
-    # spurious NVCC diagnostics because Eigen marks some methods __host__ __device__
-    # via EIGEN_DEVICE_FUNC but the full template instantiation pulls in plain
-    # __host__ helpers.  These code paths are never reached from actual CUDA
-    # kernels (they only run inside `if (!gpu_available())` branches on the host),
-    # so the warnings are false positives.
-    #
-    #   20011/20014: calling a __host__ function from a __host__ __device__ function
-    #   20012      : __host__ annotation on a defaulted function (legacy suppression)
-    #   20013/20015: constexpr variants of the above; Eigen suggests
-    #                --expt-relaxed-constexpr to allow, which we enable below.
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -diag-suppress=20011,20012,20013,20014,20015")
-else()
-    add_definitions(-DGANSU_CPU_ONLY)
+# ここで「SYCL コンパイル」をターゲット単位で指定
+target_compile_options(int1e PRIVATE -fsycl)
+target_compile_options(int2e PRIVATE -fsycl)
+target_compile_options(int2e_hash PRIVATE -fsycl)
+target_compile_options(int2c2e PRIVATE -fsycl)
+target_compile_options(int3c2e PRIVATE -fsycl)
+target_compile_options(int2e_direct PRIVATE -fsycl)
+target_compile_options(rys_eri PRIVATE -fsycl)
+target_compile_options(rys_eri_direct PRIVATE -fsycl)
+target_compile_options(rys_eri_mp2 PRIVATE -fsycl)
+target_compile_options(rys_int3c2e PRIVATE -fsycl)
+target_compile_options(rys_int2c2e PRIVATE -fsycl)
+target_compile_options(grad_w PRIVATE -fsycl)
+target_compile_options(grad_s PRIVATE -fsycl)
+target_compile_options(grad_k PRIVATE -fsycl)
+target_compile_options(grad_v PRIVATE -fsycl)
+target_compile_options(grad_g PRIVATE -fsycl)
+target_compile_options(rys_grad_g PRIVATE -fsycl)
+target_compile_options(rys_hessian_g PRIVATE -fsycl)
+target_compile_options(hessian_s PRIVATE -fsycl)
+target_compile_options(hessian_k PRIVATE -fsycl)
+target_compile_options(hessian_v PRIVATE -fsycl)
+target_compile_options(hessian_w PRIVATE -fsycl)
 endif()
 
-# C++ standard
-set(CMAKE_CXX_STANDARD 17)
+# --- oneAPI MKL ---
+find_package(MKL CONFIG REQUIRED)
 
-# Set include directories (global)
-include_directories(include)
-
-
-# ============================================================================
-# Dependencies: Eigen (header-only) and OpenMP
-# ============================================================================
-include(FetchContent)
-FetchContent_Declare(
-    eigen
-    GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
-    GIT_TAG 3.4.0
-    GIT_SHALLOW TRUE
+# --- GANSU ライブラリ ---
+set(GANSU_SOURCES
+    src_sycl/basis_set.cpp
+    src_sycl/parseXYZ.cpp
+    src_sycl/hf.dp.cpp
+    src_sycl/rhf.dp.cpp
+    src_sycl/uhf.dp.cpp
+    src_sycl/rohf.dp.cpp
+    src_sycl/gpu_manager.dp.cpp
+    src_sycl/gpu_kernels.dp.cpp
+    src_sycl/profiler.dp.cpp
+    src_sycl/parameter_manager.cpp
+    src_sycl/eri.dp.cpp
+    src_sycl/eri_ri.dp.cpp
+    src_sycl/eri_ri_posthf.dp.cpp
+    src_sycl/eri_stored.dp.cpp
+    src_sycl/eri_stored_fci.dp.cpp
+    src_sycl/eri_stored_cis.dp.cpp
+    src_sycl/cis_operator.dp.cpp
+    src_sycl/cis_operator_ri.dp.cpp
+    src_sycl/cis_operator_jk.dp.cpp
+    src_sycl/hash_half_transform.dp.cpp
+    src_sycl/half_transform_mp3.dp.cpp
+    src_sycl/eri_ri_hash.dp.cpp
+    src_sycl/eri_stored_adc2.dp.cpp
+    src_sycl/adc2_operator.dp.cpp
+    src_sycl/adc2_full_operator.dp.cpp
+    src_sycl/adc2x_operator.dp.cpp
+    src_sycl/eri_stored_adc2x.dp.cpp
+    src_sycl/eom_mp2_operator.dp.cpp
+    src_sycl/eom_mp2_schur_operator.dp.cpp
+    src_sycl/eri_stored_eom_mp2.dp.cpp
+    src_sycl/cc2_solver.dp.cpp
+    src_sycl/eom_cc2_operator.dp.cpp
+    src_sycl/eri_stored_cc2.dp.cpp
+    src_sycl/eom_cc2_operator.dp.cpp
+    src_sycl/eri_stored_eom_cc2.dp.cpp
+    src_sycl/eom_ccsd_operator.dp.cpp
+    src_sycl/eri_stored_eom_ccsd.dp.cpp
+    src_sycl/oscillator_strength.dp.cpp
+    src_sycl/eri_stored_mp4.dp.cpp
+    src_sycl/cphf_solver.dp.cpp
+    src_sycl/eri_stored_ump.dp.cpp
+    src_sycl/davidson_solver.dp.cpp
+    src_sycl/fci.dp.cpp
+    src_sycl/test_operators.dp.cpp
+    src_sycl/utils.cpp
 )
-set(EIGEN_BUILD_DOC OFF CACHE BOOL "" FORCE)
-set(EIGEN_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(eigen)
 
-# BLAS (optional): Eigen uses it automatically for DGEMM etc. if available
-find_package(BLAS QUIET)
-if(BLAS_FOUND)
-    message(STATUS "BLAS found: ${BLAS_LIBRARIES}")
-    add_definitions(-DEIGEN_USE_BLAS)
-else()
-    message(STATUS "BLAS not found — Eigen will use built-in (slower) implementations")
+add_library(gansu STATIC ${GANSU_SOURCES})
+target_compile_definitions(gansu PRIVATE PROFILE_ENABLED CONSOLE_COLOR_ENABLED)
+if(ENABLE_GPU)
+target_compile_options(gansu PRIVATE -fsycl)
 endif()
 
-find_package(OpenMP REQUIRED)
-
-
-# ============================================================================
-# Source files for integral static libraries
-# ============================================================================
-set(INTEGRAL_SOURCES
-    src/int1e.cu
-    src/int2e.cu
-    src/int2e_hash.cu
-    src/int2c2e.cu
-    src/int3c2e.cu
-    src/int2e_direct.cu
-    src/rys_eri.cu
-    src/rys_eri_direct.cu
-    src/rys_eri_mp2.cu
-    src/rys_int3c2e.cu
-    src/rys_int2c2e.cu
-)
-
-set(GRADIENT_SOURCES
-    src/grad/grad_w.cu
-    src/grad/grad_s.cu
-    src/grad/grad_k.cu
-    src/grad/grad_v.cu
-    src/grad/grad_g.cu
-    src/grad/rys_grad_g.cu
-    src/grad/rys_hessian_g.cu
-    src/grad/hessian_s.cu
-    src/grad/hessian_k.cu
-    src/grad/hessian_v.cu
-    src/grad/hessian_w.cu
-)
-
-# When GPU is disabled, compile .cu files as C++
-if(NOT ENABLE_GPU)
-    set_source_files_properties(${INTEGRAL_SOURCES} ${GRADIENT_SOURCES} PROPERTIES LANGUAGE CXX)
-endif()
-
-# Static libraries (integrals)
-foreach(src ${INTEGRAL_SOURCES})
-    get_filename_component(lib_name ${src} NAME_WE)
-    add_library(${lib_name} STATIC ${src})
-    target_link_libraries(${lib_name} Eigen3::Eigen OpenMP::OpenMP_CXX)
-endforeach()
-
-# Static libraries (gradients)
-foreach(src ${GRADIENT_SOURCES})
-    get_filename_component(lib_name ${src} NAME_WE)
-    add_library(${lib_name} STATIC ${src})
-    target_link_libraries(${lib_name} Eigen3::Eigen OpenMP::OpenMP_CXX)
-endforeach()
-
-
-# ============================================================================
-# Main GANSU library
-# ============================================================================
-set(SOURCES
-    src/basis_set.cpp
-    src/parseXYZ.cpp
-    src/hf.cu
-    src/rhf.cu
-    src/uhf.cu
-    src/rohf.cu
-    src/gpu_manager.cu
-    src/gpu_kernels.cu
-    src/profiler.cu
-    src/parameter_manager.cpp
-    src/eri.cu
-    src/eri_ri.cu
-    src/eri_ri_posthf.cu
-    src/eri_stored.cu
-    src/eri_stored_fci.cu
-    src/eri_stored_cis.cu
-    src/cis_operator.cu
-    src/cis_operator_ri.cu
-    src/cis_operator_jk.cu
-    src/hash_half_transform.cu
-    src/half_transform_mp3.cu
-    src/eri_ri_hash.cu
-    src/eri_stored_adc2.cu
-    src/adc2_operator.cu
-    src/adc2_full_operator.cu
-    src/adc2x_operator.cu
-    src/eri_stored_adc2x.cu
-    src/eom_mp2_operator.cu
-    src/eom_mp2_schur_operator.cu
-    src/eri_stored_eom_mp2.cu
-    src/cc2_solver.cu
-    src/eom_cc2_operator.cu
-    src/eri_stored_cc2.cu
-    src/eri_stored_eom_cc2.cu
-    src/eom_ccsd_operator.cu
-    src/eri_stored_eom_ccsd.cu
-    src/ccsd_lambda.cu
-    src/ccsd_lambda_gpu.cu
-    src/progress.cu
-    src/oscillator_strength.cu
-    src/eri_stored_mp4.cu
-    src/cphf_solver.cu
-    src/eri_stored_ump.cu
-    src/davidson_solver.cu
-    src/fci.cu
-    src/test_operators.cu
-    src/utils.cpp
-)
-
-if(NOT ENABLE_GPU)
-    set_source_files_properties(${SOURCES} PROPERTIES LANGUAGE CXX)
-endif()
-
-add_library(gansu STATIC ${SOURCES})
-set_target_properties(gansu PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(gansu PRIVATE PROFILE_ENABLED)
-target_compile_definitions(gansu PRIVATE CONSOLE_COLOR_ENABLED)
-target_link_libraries(gansu
-        Eigen3::Eigen
-        OpenMP::OpenMP_CXX
-        $<$<BOOL:${BLAS_FOUND}>:${BLAS_LIBRARIES}>
-        int1e
-        int2e
-        int2e_hash
-        int2c2e
-        int3c2e
-        int2e_direct
+# target_link_libraries(gansu PRIVATE int1e int2e int2c2e int3c2e MKL::MKL_SYCL)
+target_link_libraries(gansu PRIVATE int1e int2e int2e_hash int2c2e int3c2e int2e_direct
         rys_eri
         rys_eri_direct
         rys_eri_mp2
+        MKL::MKL_SYCL
         rys_int3c2e
         rys_int2c2e
         grad_w
@@ -237,63 +162,28 @@ target_link_libraries(gansu
         hessian_k
         hessian_v
         hessian_w
-    )
+        )
+
+# --- 実行ファイル ---
+add_executable(HF_main src_sycl/HF_main.dp.cpp)
+target_compile_definitions(HF_main PRIVATE PROFILE_ENABLED CONSOLE_COLOR_ENABLED)
 
 if(ENABLE_GPU)
-    target_link_libraries(gansu cublas cusolver ${CUDA_LIBRARIES})
-    # Delay-load cuBLAS/cuSOLVER DLLs (Windows only) so binary runs without GPU
-    if(WIN32)
-        target_link_options(gansu PUBLIC /DELAYLOAD:cublas64_12.dll /DELAYLOAD:cusolver64_11.dll)
-        target_link_libraries(gansu delayimp)
-    endif()
+target_compile_options(HF_main PRIVATE -fsycl)
 endif()
 
+target_link_libraries(HF_main PRIVATE gansu)
 
-# ============================================================================
-# Shared library for C API / Python binding
-# ============================================================================
-set(API_SOURCE src/gansu_api.cu)
-if(NOT ENABLE_GPU)
-    set_source_files_properties(${API_SOURCE} PROPERTIES LANGUAGE CXX)
-endif()
-
-add_library(gansu_shared SHARED ${API_SOURCE})
-target_compile_definitions(gansu_shared PRIVATE PROFILE_ENABLED)
-target_link_libraries(gansu_shared gansu)
-set_target_properties(gansu_shared PROPERTIES
-    OUTPUT_NAME "gansu"
-    POSITION_INDEPENDENT_CODE ON)
-
-# ============================================================================
-# Main executable
-# ============================================================================
-set(MAIN_SOURCE src/HF_main.cu)
-if(NOT ENABLE_GPU)
-    set_source_files_properties(${MAIN_SOURCE} PROPERTIES LANGUAGE CXX)
-endif()
-
-add_executable(gansu_cli ${MAIN_SOURCE})
-set_target_properties(gansu_cli PROPERTIES OUTPUT_NAME "gansu")
-target_compile_definitions(gansu_cli PRIVATE PROFILE_ENABLED)
-target_compile_definitions(gansu_cli PRIVATE CONSOLE_COLOR_ENABLED)
-target_link_libraries(gansu_cli gansu)
-
-# Legacy name (backward compatibility)
-add_executable(HF_main ${MAIN_SOURCE})
-target_compile_definitions(HF_main PRIVATE PROFILE_ENABLED)
-target_compile_definitions(HF_main PRIVATE CONSOLE_COLOR_ENABLED)
-target_link_libraries(HF_main gansu)
+# --- TBB が必要なら ---
+# find_package(TBB REQUIRED)
+# target_link_libraries(gansu PRIVATE TBB::tbb)
 
 
-# ============================================================================
-# Tests (optional)
-# ============================================================================
+# Add test directory (optional, can be enabled/disabled)
 option(BUILD_TESTS "Build the test suite" OFF)
 if(BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(test)
+    add_subdirectory(test_sycl)
 endif()
-
 
 # GANSU-UI (Web UI) is maintained as a separate project under ui/.
 # To build and run the UI, see ui/README.md.

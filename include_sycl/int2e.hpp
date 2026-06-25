@@ -22,6 +22,9 @@
 #include "boys.hpp"
 #include "types.hpp"
 #include "utils_cuda.hpp"
+#include <cstdlib>
+#include <string>
+
 
 #ifndef M_PI_2_5
     #define M_PI_2_5 17.49341832762486284622				
@@ -32,6 +35,60 @@
 #endif
 
 namespace gansu::gpu{
+
+// ============================================================
+//  atomic op wrappers
+//
+//  CUDA's `atomicAdd`/`atomicCAS` for double / unsigned long long are
+//  __device__-only built-ins, so calling them from a `__host__ __device__`
+//  function fails to compile in the host pass.  We provide thin wrappers
+//  that dispatch at compile time:
+//    - device side  (__CUDA_ARCH__ defined): forward to ::atomicAdd / ::atomicCAS
+//    - host side: use OpenMP atomic / a serialised CAS.  In CPU-only builds
+//      the cuda_compat stubs already do this, but we still need explicit
+//      wrappers because in hybrid builds (ENABLE_GPU=ON, --cpu runtime) the
+//      header is parsed by NVCC and the ::atomicXxx names remain the GPU
+//      built-ins.
+// ============================================================
+template <typename T>
+inline void gansu_atomic_add(T* address, T val) {
+#ifdef __SYCL_DEVICE_ONLY__
+    sycl::atomic_ref< T,
+        sycl::memory_order::relaxed,
+        sycl::memory_scope::device,
+        sycl::access::address_space::global_space
+    > atomic_data(*address);
+
+    atomic_data.fetch_add(val);
+#else
+    #pragma omp atomic
+    *address += val;
+#endif
+}
+
+template <typename T>
+inline T gansu_atomic_cas(T* address, T compare, T val) {
+#ifdef __SYCL_DEVICE_ONLY__
+    sycl::atomic_ref< T,
+        sycl::memory_order::relaxed,
+        sycl::memory_scope::device,
+        sycl::access::address_space::global_space
+    > atomic_data(*address);
+
+    atomic_data.compare_exchange_strong(compare, val);
+
+    return compare;
+#else
+    T old;
+    #pragma omp critical (gansu_atomic_cas)
+    {
+        old = *address;
+        if (old == compare) *address = val;
+    }
+    return old;
+#endif
+}
+
 
 SYCL_EXTERNAL void ssss2e(sycl::nd_item<1> item_ct1,
             double *g_int2e, const PrimitiveShell *g_shell,
@@ -104,6 +161,16 @@ SYCL_EXTERNAL void MD_1T1SP(sycl::nd_item<1> item_ct1,
               const double *g_boys_grid, const size_t head_bra,
               const size_t head_ket);
 
+SYCL_EXTERNAL void RysERI(sycl::nd_item<1> item_ct1,
+              double* g_int2e, const PrimitiveShell* g_shell,
+              const real_t* g_cgto_normalization_factors,
+              const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+              const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+              const size_t num_threads,
+              const real_t schwarz_screening_threshold,
+              const double* g_upper_bound_factors, const int num_basis,
+              const double* g_boys_grid, const size_t head_bra,
+              const size_t head_ket);
 
 SYCL_EXTERNAL void get_schwarz_upper_bound_factors_ss(sycl::nd_item<1> item_ct1,
     const PrimitiveShell *g_shell, const real_t *g_cgto_normalization_factors,
@@ -140,13 +207,22 @@ using eri_kernel_t = void (*)(double*, const PrimitiveShell*, const real_t*, con
 using schwarz_kernel_t = void (*)(const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const size_t, const size_t, const double*, double*);
 using schwarz_aux_kernel_t = void (*)(const PrimitiveShell*, const real_t*, const ShellTypeInfo, const size_t, const size_t, const double*, double*);
 
-// ここを対角，非対角の分岐にするぐらい？
+// ERI kernel selection for D+ shells: RysERI (default) or MD_1T1SP (legacy)
+// Set via environment variable: GANSU_ERI_KERNEL=md to use McMurchie-Davidson
+inline bool use_md_kernel() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("GANSU_ERI_KERNEL");
+        cached = (env && std::string(env) == "md") ? 1 : 0;
+    }
+    return cached == 1;
+}
 
 inline void launch_eri_kernel(sycl::nd_item<1> item, int a, int b, int c, int d,
 real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3, // s0=s1=s2=s3
     const size_t num_threads, const real_t swartz_screening_threshold, const real_t* g_upper_bound_factors,
-    const int num_basis, const real_t* g_boys_grid, const size_t head_bra, const size_t head_ket)
+    const int num_basis, const real_t* g_boys_grid, const size_t head_bra, const size_t head_ket, bool use_md_kernel)
 {
     if(a>b) std::swap(a, b);
     if(c>d) std::swap(c, d);
@@ -155,18 +231,7 @@ real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalizati
         std::swap(b, d);
     }
 
-    //if(a==c && b==d) return UTM_1T1SP;
-    //else return RCT_1T1SP;
-
-    // if(a==0 && b==0 && c==0 && d==0)      return ssss2e;
-    // else if(a==0 && b==0 && c==0 && d==1) return sssp2e;
-    // else if(a==0 && b==0 && c==1 && d==1) return sspp2e;
-    // else if(a==0 && b==1 && c==0 && d==1) return spsp2e;
-    // else if(a==0 && b==1 && c==1 && d==1) return sppp2e;
-    // else if(a==1 && b==1 && c==1 && d==1) return pppp2e;
-    // else throw std::runtime_error("Invalid shell type");
-
-    // Hybrid
+    // S/P specialized kernels (always used)
     if (a == 0 && b == 0 && c == 0 && d == 0) ssss2e( item,
     g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
     num_threads, swartz_screening_threshold, g_upper_bound_factors,
@@ -191,10 +256,20 @@ real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalizati
     g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
     num_threads, swartz_screening_threshold, g_upper_bound_factors,
     num_basis, g_boys_grid, head_bra, head_ket);
-    else MD_1T1SP( item,
-    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
-    num_threads, swartz_screening_threshold, g_upper_bound_factors,
-    num_basis, g_boys_grid, head_bra, head_ket);
+    // D+ shells: Rys quadrature or McMurchie-Davidson
+    else {
+        if (use_md_kernel){
+            MD_1T1SP( item,
+            g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+            num_threads, swartz_screening_threshold, g_upper_bound_factors,
+            num_basis, g_boys_grid, head_bra, head_ket);
+        } else {
+            RysERI( item,
+            g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+            num_threads, swartz_screening_threshold, g_upper_bound_factors,
+            num_basis, g_boys_grid, head_bra, head_ket);
+        }
+    }
 }
 
 
@@ -1327,6 +1402,131 @@ inline constexpr int tuv_list[2925][3] =
 
 
 
+// ========== Hash table ERI versions ==========
+// Hash versions of ERI kernels (COO output: keys, values, counter)
+SYCL_EXTERNAL void ssss2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+
+SYCL_EXTERNAL void sssp2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+SYCL_EXTERNAL void sspp2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+SYCL_EXTERNAL void spsp2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+SYCL_EXTERNAL void sppp2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+SYCL_EXTERNAL void pppp2e_hash(sycl::nd_item<1> item_ct1,
+            unsigned long long* hash_keys, double* hash_values, size_t hash_mask,
+            const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+            const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+            const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+            const size_t num_threads, const real_t schwarz_screening_threshold,
+            const double* g_upper_bound_factors, const int num_basis,
+            const double* g_boys_grid, const size_t head_bra,
+            const size_t head_ket, size_t capacity_mask = 0);
+
+// Hash insert helper: canonical key + atomicAdd accumulation
+inline
+bool _is_canonical(int a, int b, int c, int d) {
+    if (a > b) return false;
+    if (c > d) return false;
+    if (a > c || (a == c && b > d)) return false;
+    return true;
+}
+
+inline
+void _hash_insert_inline(unsigned long long* keys, double* values,
+    size_t capacity_mask, int i, int j, int k, int l, double res)
+{
+    size_t4 sorted = sort_eri_index(i, j, k, l);
+    unsigned long long key = (static_cast<unsigned long long>(sorted.x) << 48) |
+                             (static_cast<unsigned long long>(sorted.y) << 32) |
+                             (static_cast<unsigned long long>(sorted.z) << 16) |
+                             static_cast<unsigned long long>(sorted.w);
+    unsigned long long h = key;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33;
+    size_t slot = static_cast<size_t>(h) & capacity_mask;
+    while (true) {
+        unsigned long long prev = gansu_atomic_cas(&keys[slot], 0xFFFFFFFFFFFFFFFFULL, key);
+        if (prev == 0xFFFFFFFFFFFFFFFFULL || prev == key) {
+            gansu_atomic_add(&values[slot], res);
+            return;
+        }
+        slot = (slot + 1) & capacity_mask;
+    }
+}
+
+inline
+void addToResult_hash(double res, unsigned long long* keys, double* values,
+    size_t capacity_mask, int p, int q, int r, int s, int nao,
+    bool sym_bra, bool sym_ket, bool sym_braket)
+{
+    if (_is_canonical(p, q, r, s))
+        _hash_insert_inline(keys, values, capacity_mask, p, q, r, s, res);
+    if (!sym_bra && _is_canonical(q, p, r, s))
+        _hash_insert_inline(keys, values, capacity_mask, q, p, r, s, res);
+    if (!sym_ket && _is_canonical(p, q, s, r))
+        _hash_insert_inline(keys, values, capacity_mask, p, q, s, r, res);
+    if (!sym_bra && !sym_ket && _is_canonical(q, p, s, r))
+        _hash_insert_inline(keys, values, capacity_mask, q, p, s, r, res);
+    if (!sym_braket) {
+        if (_is_canonical(r, s, p, q))
+            _hash_insert_inline(keys, values, capacity_mask, r, s, p, q, res);
+        if (!sym_bra && _is_canonical(r, s, q, p))
+            _hash_insert_inline(keys, values, capacity_mask, r, s, q, p, res);
+        if (!sym_ket && _is_canonical(s, r, p, q))
+            _hash_insert_inline(keys, values, capacity_mask, s, r, p, q, res);
+        if (!sym_bra && !sym_ket && _is_canonical(s, r, q, p))
+            _hash_insert_inline(keys, values, capacity_mask, s, r, q, p, res);
+    }
+}
+
+inline
+void addToResult_hash(double res, unsigned long long* keys, double* values,
+    size_t capacity_mask, int p, int q, int r, int s, int nao,
+    bool sym_bra, bool sym_ket, bool sym_braket,
+    const double* g_cgto_normalization_factors)
+{
+    res *= g_cgto_normalization_factors[p] * g_cgto_normalization_factors[q]
+         * g_cgto_normalization_factors[r] * g_cgto_normalization_factors[s];
+    addToResult_hash(res, keys, values, capacity_mask, p, q, r, s, nao, sym_bra, sym_ket, sym_braket);
+}
 
 } // namespace gansu::gpu
 

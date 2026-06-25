@@ -4,7 +4,6 @@
 
 #include <gtest/gtest.h>
 #include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
 #include <cmath>
 #include <vector>
 #include <cstdio>
@@ -25,6 +24,7 @@ void test_rys_roots_kernel(
 class RysQuadratureTest : public ::testing::Test {
 protected:
     double* d_boys_grid = nullptr;
+    sycl::queue workq{sycl::default_selector_v};
 
     void SetUp() override {
         // Allocate and initialize Boys function lookup table
@@ -43,12 +43,16 @@ protected:
         // Allocate a placeholder Boys grid (the actual grid is embedded in the binary)
         // The getIncrementalBoys function handles T=0 and large T analytically,
         // so for those cases the grid is not needed.
-        cudaMalloc(&d_boys_grid, sizeof(double));  // Minimal allocation
+//        cudaMalloc(&d_boys_grid, sizeof(double));  // Minimal allocation
+        d_boys_grid = sycl::malloc_device<double>(1, workq);
+        workq.memset(d_boys_grid, 0, sizeof(double));
     }
 
     void TearDown() override {
         if (d_boys_grid)
-            dpct::dpct_free(d_boys_grid, dpct::get_in_order_queue());
+            sycl::free(d_boys_grid, workq);
+            d_boys_grid = nullptr;
+//            dpct::dpct_free(d_boys_grid, dpct::get_in_order_queue());
     }
 };
 

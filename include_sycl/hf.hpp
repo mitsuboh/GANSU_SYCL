@@ -112,6 +112,8 @@ public:
      */
     int get_num_electrons() const { return num_electrons; }
 
+    real_t get_energy_difference() const { return energy_difference_; } ///< Get the energy difference from the previous iteration
+
     /**
      * @brief Get the number of alpha electrons
      */
@@ -294,6 +296,12 @@ public:
     const std::string& get_eom_cc2_solver() const { return eom_cc2_solver_; }
 
     /**
+     * @brief Get spin type for excited states: "singlet" or "triplet"
+     */
+    const std::string& get_spin_type() const { return spin_type_; }
+    bool is_triplet() const { return spin_type_ == "triplet"; }
+
+    /**
      * @brief Get excitation energies (populated after CIS/EOM calculations)
      */
     const std::vector<real_t>& get_excitation_energies() const { return excitation_energies_; }
@@ -390,6 +398,7 @@ protected:
     real_t post_hf_energy_; ///< Post-HF energy
     int n_excited_states_; ///< Number of excited states to compute
     std::string adc2_solver_; ///< ADC(2) solver mode: schur_static, schur_omega, full
+    std::string spin_type_; ///< Spin type for excited states: "singlet" or "triplet"
     std::string eom_mp2_solver_; ///< EOM-MP2 solver mode: full, schur
     std::string eom_cc2_solver_; ///< EOM-CC2 solver mode: auto, schur_static, schur_omega, full
     std::vector<real_t> excitation_energies_; ///< Excitation energies (CIS/EOM)
@@ -543,7 +552,16 @@ public:
      * @details The result can be used for geometry optimization or force calculations.
      */
     virtual std::vector<double> compute_Energy_Gradient() = 0;
-    
+
+    /**
+     * @brief Compute the analytic Hessian of the total electronic energy
+     * @details Returns the second derivative matrix d²E/dR_i dR_j as a flat vector
+     *          of size (3*num_atoms)^2 in row-major order.
+     * @return Hessian matrix as flat vector
+     */
+    virtual std::vector<double> compute_Energy_Hessian() {
+        throw std::runtime_error("Hessian not implemented for this method.");
+    }
 
     /**
      * @brief Export the density matrix

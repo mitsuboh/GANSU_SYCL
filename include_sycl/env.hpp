@@ -20,8 +20,15 @@
 
 #pragma once
 
-#include <sycl/sycl.hpp>
 #include <iostream>
+
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
+#include <sycl/sycl.hpp>
+#endif
+
+
 //#include <mkl.h>
 
 
@@ -31,6 +38,9 @@ namespace gansu{
  * @brief Display the environment information
  */
 inline void display_env_info(){
+#ifdef GANSU_CPU_ONLY
+    std::cout << "GANSU CPU-only build (no GPU)" << std::endl;
+#else
     // SYCL Platform Version
     sycl::queue& workq = gpu::GPUHandle::syclqueue();
     auto platform = workq.get_device().get_platform();
@@ -44,6 +54,7 @@ inline void display_env_info(){
     mkl_get_version(&ver);
     std::cout << "MKL Version: " << ver.MajorVersion << "." << ver.MinorVersion << "." << ver.UpdateVersion << std::endl ;
 */
+#endif
 }
 
 

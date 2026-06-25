@@ -11,7 +11,7 @@ add_link_options(-fsycl)
 include(FetchContent)
 FetchContent_Declare(
     googletest
-    URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
 )
 FetchContent_MakeAvailable(googletest)
 
@@ -24,6 +24,7 @@ set(TEST_SOURCES
     test_gpu_kernels.dp.cpp
     test_davidson_solver.dp.cpp
     test_validation.dp.cpp
+    test_rys_quadrature.dp.cpp
 )
 
 add_executable(test_runner ${TEST_SOURCES})

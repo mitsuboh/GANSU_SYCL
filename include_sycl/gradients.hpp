@@ -124,6 +124,14 @@ void compute_gradients_two_electron(const sycl::nd_item<1>& item_ct1,
     const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
     const size_t num_threads, const int num_basis, const double *g_boys_grid);
 
+SYCL_EXTERNAL
+void Rys_compute_gradients_two_electron(const sycl::nd_item<1>& item_ct1,
+    double* g_gradients, const real_t* g_density_matrix,
+    const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+    const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+    const size_t num_threads, const int num_basis, const double* g_boys_grid);
+
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
 void compute_gradients_two_electron_wrapper(
     double *g_gradients, const real_t *g_density_matrix,
@@ -131,6 +139,15 @@ void compute_gradients_two_electron_wrapper(
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
     const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
     const size_t num_threads, const int num_basis, const double *g_boys_grid);
+
+// With 4-index 2-PDM correction for MP2 gradient
+SYCL_EXTERNAL
+void Rys_compute_gradients_two_electron_2pdm(const sycl::nd_item<1>& item_ct1,
+    double* g_gradients, const real_t* g_density_matrix,
+    const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+    const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+    const size_t num_threads, const int num_basis, const double* g_boys_grid, const double* g_gamma_4idx);
 
 // UHF version: handmade wrapper not sure why it is needed
 void compute_gradients_two_electron_uhf_wrapper(
@@ -149,14 +166,26 @@ void compute_gradients_two_electron_uhf(const sycl::nd_item<1>& item_ct1,
     const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
     const size_t num_threads, const int num_basis, const double* g_boys_grid);
 
+SYCL_EXTERNAL
+void Rys_compute_gradients_two_electron_uhf(const sycl::nd_item<1>& item_ct1,
+    double* g_gradients, const real_t* g_density_matrix_a,
+    const real_t* g_density_matrix_b, const PrimitiveShell* g_shell,
+    const real_t* g_cgto_normalization_factors, const ShellTypeInfo shell_s0,
+    const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3,
+    const size_t num_threads, const int num_basis, const double* g_boys_grid);
+
 // define the kernel functions as function poconst inters for one electron const integrals
 using compute_basis_deriv_overlap = void (*)(double*, const real_t*, const PrimitiveShell*, const real_t*, const int, ShellTypeInfo, ShellTypeInfo, const size_t);
 using compute_basis_deriv_kinetic = void (*)(double*, const real_t*, const PrimitiveShell*, const real_t*, const int, ShellTypeInfo, ShellTypeInfo, const size_t);
 using compute_basis_deriv_nuclear = void (*)(double*, const real_t*, const PrimitiveShell*, const real_t*, const Atom*, const int, const int, ShellTypeInfo, ShellTypeInfo, const size_t, const real_t*);
 
-using compute_basis_deriv_repulsion = void (*)(double*, const real_t*, const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const size_t, const int, const double*);
+using compute_basis_deriv_repulsion = void (*)(const sycl::nd_item<1>&, double*, const real_t*, const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const size_t, const int, const double*);
 
-using compute_basis_deriv_repulsion_uhf = void (*)(double*, const real_t*, const real_t*, const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const size_t, const int, const double*);
+using compute_basis_deriv_repulsion_uhf = void (*)(const sycl::nd_item<1>&, double*, const real_t*, const real_t*, const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const size_t, const int, const double*);
+
+// With optional 4-index 2-PDM correction (for MP2 gradient)
+using compute_basis_deriv_repulsion_2pdm = void (*)(const sycl::nd_item<1>&, double*, const real_t*, const PrimitiveShell*, const real_t*, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const ShellTypeInfo, const size_t, const int, const double*, const double*);
+
 
 
 #ifndef ND_DIST_GPU
@@ -653,13 +682,29 @@ inline compute_basis_deriv_nuclear get_compute_gradients_nuclear() {
 }
 
 inline compute_basis_deriv_repulsion get_compute_gradients_repulsion() {
-    return compute_gradients_two_electron_wrapper;
+//    return compute_gradients_two_electron_wrapper;
+    return Rys_compute_gradients_two_electron;
 }
 
 inline compute_basis_deriv_repulsion_uhf get_compute_gradients_repulsion_uhf() {
-    return compute_gradients_two_electron_uhf_wrapper;
+//    return compute_gradients_two_electron_uhf_wrapper;
+    return Rys_compute_gradients_two_electron_uhf;
 }
 
+inline compute_basis_deriv_repulsion_2pdm get_compute_gradients_repulsion_2pdm() {
+    return Rys_compute_gradients_two_electron_2pdm;
+}
+
+
+// Hessian kernels (1-electron)
+SYCL_EXTERNAL
+void compute_hessian_overlap(const sycl::nd_item<1>&, double* g_hessian, const real_t* g_W_matrix, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors, const int num_basis, const int num_atoms, ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, const size_t num_threads);
+SYCL_EXTERNAL
+void compute_hessian_kinetic(const sycl::nd_item<1>&, double* g_hessian, const real_t* g_density_matrix, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors, const int num_basis, const int num_atoms, ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, const size_t num_threads);
+SYCL_EXTERNAL
+void compute_hessian_nuclear_attraction(const sycl::nd_item<1>&, double* g_hessian, const real_t* g_density_matrix, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors, const Atom* g_atoms, const int num_basis, const int num_atoms, ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, const size_t num_threads, const double* g_boys_grid);
+SYCL_EXTERNAL
+void compute_hessian_nuclear_repulsion(const sycl::nd_item<1>&, double* g_hessian, const Atom* g_atoms, const int num_atoms);
 
 } // namespace gansu::gpu
 

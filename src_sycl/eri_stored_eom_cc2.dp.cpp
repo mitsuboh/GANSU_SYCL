@@ -31,7 +31,6 @@
 
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-//#include <dpct/dpct.hpp>
 #include <iomanip>
 #include <iostream>
 #include <vector>

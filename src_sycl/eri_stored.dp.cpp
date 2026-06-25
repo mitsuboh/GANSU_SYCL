@@ -23,8 +23,11 @@
 #include "diis.hpp"
 #include "eri_stored.hpp"
 #include "device_host_memory.hpp"
+#include "cphf_solver.hpp"
 
 #include "ao2mo.syh"
+
+#include <Eigen/Dense>
 
 #define FULLMASK 0xffffffff
 
@@ -464,7 +467,6 @@ void build_Wabcd_kernel(const sycl::nd_item<1> item,
                                     int nvir) {
     const size_t gid = item.get_global_linear_id();
     size_t vv = (size_t)nvir * nvir;
-    size_t vvv = vv * nvir;
     size_t vv2 = vv * vv;
     if (gid >= vv2) return;
 
@@ -962,10 +964,185 @@ void mp2_moeri_kernel(
   }
 }
 
+// Direct MP2 energy accumulation kernel
+// V is (nocc, nvir, nvir, bj) where j ranges from j_start to j_start+bj-1
+// V[i*nvir*nvir*bj + a*nvir*bj + b*bj + jj] = (ia|jb) for j = j_start + jj
+SYCL_EXTERNAL
+void mp2_stored_kernel_ovov_direct(sycl::nd_item<1> item,
+    double* g_energy, const double* V, const double* g_eps,
+    const int nocc, const int nvir, const int j_start, const int bj)
+{
+    double tmp = 0.0;
+    const size_t seq = item.get_global_linear_id();
+    const size_t total = (size_t)nocc * nvir * nocc * nvir;
+    if (seq < total) {
+        // Decode (i, a, j_local_within_nocc, b) from flat index over full (nocc,nvir,nocc,nvir)
+        const int ia = seq / ((size_t)nocc * nvir);
+        const int jb = seq % ((size_t)nocc * nvir);
+        const int i = ia / nvir;
+        const int a = ia % nvir;
+        const int j = jb / nvir;
+        const int b = jb % nvir;
+
+        // Check if j is in current block
+        const int jj = j - j_start;
+        if (jj >= 0 && jj < bj) {
+            const double iajb = V[(size_t)i*nvir*nvir*bj + (size_t)a*nvir*bj + (size_t)b*bj + jj];
+            const double ibja = V[(size_t)i*nvir*nvir*bj + (size_t)b*nvir*bj + (size_t)a*bj + jj];
+            tmp = iajb * (2.0 * iajb - ibja) / (g_eps[i] + g_eps[j] - g_eps[nocc + a] - g_eps[nocc + b]);
+        }
+    }
+
+    double group_sum = sycl::reduce_over_group(item.get_group(), tmp, sycl::plus<>());
+
+    if (item.get_local_linear_id() == 0) {
+        sycl::atomic_ref< double, sycl::memory_order::relaxed, sycl::memory_scope::device,
+            sycl::access::address_space::global_space> energy_atomic(*g_energy);
+            energy_atomic.fetch_add(group_sum);
+    }
+}
 
 
+// ============================================================
+//  Hash COO → dense OVOV transformation kernel
+//  Each thread processes one COO entry (μν|λσ) and accumulates
+//  contributions to (ia|jb) using MO coefficients.
+// ============================================================
+SYCL_EXTERNAL void hash_coo_to_ovov_kernel(sycl::nd_item<1> item,
+    const unsigned long long* __restrict__ g_coo_keys,
+    const double* __restrict__ g_coo_values,
+    const size_t num_entries,
+    const double* __restrict__ g_C,   // MO coefficients [nao × nao] row-major
+    double* __restrict__ g_ovov,       // output OVOV [nocc*nvir*nocc*nvir]
+    const int nao, const int nocc, const int nvir)
+{
+    const size_t tid = item.get_global_linear_id();
+    if (tid >= num_entries) return;
 
+    const unsigned long long key = g_coo_keys[tid];
+    const double val = g_coo_values[tid];
+    if (fabs(val) < 1e-18) return;
 
+    // Decode canonical (mu<=nu, la<=si, mn<=ls) indices
+    int mu = (int)((key >> 48) & 0xFFFF);
+    int nu = (int)((key >> 32) & 0xFFFF);
+    int la = (int)((key >> 16) & 0xFFFF);
+    int si = (int)(key & 0xFFFF);
+
+    // Enumerate all unique permutations of (μν|λσ) under 8-fold symmetry.
+    // Canonical: mu<=nu, la<=si, (mu,nu)<=(la,si).
+    // 8 permutations: (mn|ls), (nm|ls), (mn|sl), (nm|sl),
+    //                 (ls|mn), (sl|mn), (ls|nm), (sl|nm)
+    // Use a small buffer and deduplicate.
+    struct Perm { int m, n, l, s; };
+    Perm perms[8] = {
+        {mu,nu,la,si}, {nu,mu,la,si}, {mu,nu,si,la}, {nu,mu,si,la},
+        {la,si,mu,nu}, {si,la,mu,nu}, {la,si,nu,mu}, {si,la,nu,mu}
+    };
+    // Deduplicate: mark visited by comparing encoded (m,n,l,s)
+    int n_unique = 0;
+    Perm unique[8];
+    for (int p = 0; p < 8; p++) {
+        bool dup = false;
+        for (int q = 0; q < n_unique; q++) {
+            if (perms[p].m == unique[q].m && perms[p].n == unique[q].n &&
+                perms[p].l == unique[q].l && perms[p].s == unique[q].s) {
+                dup = true; break;
+            }
+        }
+        if (!dup) unique[n_unique++] = perms[p];
+    }
+
+    for (int p = 0; p < n_unique; p++) {
+        int m = unique[p].m, n = unique[p].n, l = unique[p].l, s = unique[p].s;
+        // (ia|jb) += C(m,i)*C(n,a+nocc) * val * C(l,j)*C(s,b+nocc)
+        for (int i = 0; i < nocc; i++) {
+            double Cmi = g_C[m * nao + i];
+            if (fabs(Cmi) < 1e-15) continue;
+            for (int a = 0; a < nvir; a++) {
+                double CnA = g_C[n * nao + (a + nocc)];
+                if (fabs(CnA) < 1e-15) continue;
+                double fac1 = Cmi * CnA * val;
+                for (int j = 0; j < nocc; j++) {
+                    double ClJ = g_C[l * nao + j];
+                    if (fabs(ClJ) < 1e-15) continue;
+                    double fac2 = fac1 * ClJ;
+                    for (int b = 0; b < nvir; b++) {
+                        double CsB = g_C[s * nao + (b + nocc)];
+                        atomic_add(&g_ovov[((size_t)i * nvir + a) * nocc * nvir + j * nvir + b],
+                                  fac2 * CsB);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================
+//  Hash COO → full dense MO ERI transformation kernel
+//  Each thread processes one COO entry and accumulates all
+//  MO ERI contributions (pq|rs) = Σ C(μ,p)C(ν,q)(μν|λσ)C(λ,r)C(σ,s)
+// ============================================================
+SYCL_EXTERNAL void hash_coo_to_mo_eri_kernel(sycl::nd_item<1> item,
+    const unsigned long long* __restrict__ g_coo_keys,
+    const double* __restrict__ g_coo_values,
+    const size_t num_entries,
+    const double* __restrict__ g_C,
+    double* __restrict__ g_mo_eri,
+    const int nao)
+{
+    const size_t tid = item.get_global_linear_id();
+   if (tid >= num_entries) return;
+
+    const unsigned long long key = g_coo_keys[tid];
+    const double val = g_coo_values[tid];
+    if (fabs(val) < 1e-18) return;
+
+    int mu = (int)((key >> 48) & 0xFFFF);
+    int nu = (int)((key >> 32) & 0xFFFF);
+    int la = (int)((key >> 16) & 0xFFFF);
+    int si = (int)(key & 0xFFFF);
+
+    // 8-fold symmetry: enumerate unique permutations
+    struct Perm { int m, n, l, s; };
+    Perm perms[8] = {
+        {mu,nu,la,si}, {nu,mu,la,si}, {mu,nu,si,la}, {nu,mu,si,la},
+        {la,si,mu,nu}, {si,la,mu,nu}, {la,si,nu,mu}, {si,la,nu,mu}
+    };
+    int n_unique = 0;
+    Perm unique[8];
+    for (int pp = 0; pp < 8; pp++) {
+        bool dup = false;
+        for (int q = 0; q < n_unique; q++)
+            if (perms[pp].m == unique[q].m && perms[pp].n == unique[q].n &&
+                perms[pp].l == unique[q].l && perms[pp].s == unique[q].s) { dup = true; break; }
+        if (!dup) unique[n_unique++] = perms[pp];
+    }
+
+    const size_t nao2 = (size_t)nao * nao;
+    for (int pp = 0; pp < n_unique; pp++) {
+        int m = unique[pp].m, n = unique[pp].n, l = unique[pp].l, s = unique[pp].s;
+        for (int p = 0; p < nao; p++) {
+            double Cmp = g_C[m * nao + p];
+            if (fabs(Cmp) < 1e-15) continue;
+            for (int q = 0; q < nao; q++) {
+                double CnQ = g_C[n * nao + q];
+                if (fabs(CnQ) < 1e-15) continue;
+                double fac1 = Cmp * CnQ * val;
+                for (int r = 0; r < nao; r++) {
+                    double ClR = g_C[l * nao + r];
+                    if (fabs(ClR) < 1e-15) continue;
+                    double fac2 = fac1 * ClR;
+                    for (int ss = 0; ss < nao; ss++) {
+                        double CsS = g_C[s * nao + ss];
+                        atomic_add(&g_mo_eri[((size_t)p * nao + q) * nao2 + r * nao + ss],
+                                  fac2 * CsS);
+                    }
+                }
+            }
+        }
+    }
+}
 
 void mp2_stored_kernel_ovov(
     sycl::nd_item<1> item,
@@ -1265,6 +1442,870 @@ real_t ERI_Stored_RHF::compute_mp2_energy() {
     return E_MP2;
 }
 
+
+// ============================================================
+//  MP2 Effective Densities for Gradient Calculation
+//
+//  Computes:
+//    1. MO integrals (ia|jb) and T2 amplitudes
+//    2. Unrelaxed MP2 density: P_oo, P_vv (via DGEMM)
+//    3. Z-vector Lagrangian L_ai
+//    4. Z-vector solve via CPHF
+//    5. Relaxed density → AO basis → P_eff
+//    6. Energy-weighted density → W_eff
+//    7. 2-PDM contribution → Gamma_eff
+// ============================================================
+void ERI_Stored_RHF::compute_mp2_effective_densities(
+    real_t* d_P_eff, real_t* d_W_eff, real_t* d_Gamma_eff, real_t* d_P_2el)
+{
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+    const int nao = rhf_.get_num_basis();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = nao - nocc;
+    const int nmo = nao;
+    const size_t nao2 = (size_t)nao * nao;
+    const size_t novov = (size_t)nocc * nvir * nocc * nvir;
+    const double zero = 0.0;
+
+    const real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
+    real_t* d_eri_ao = eri_matrix_.device_ptr();
+
+    std::cout << "  [MP2 Gradient] Computing effective densities..." << std::endl;
+    std::cout << "    nao=" << nao << " nocc=" << nocc << " nvir=" << nvir << std::endl;
+
+    // -------------------------------------------------------
+    // Step 1: OVOV MO integrals
+    //   compute_mp2_energy() has already been called and overwrote
+    //   eri_matrix_ with (ia|jb) OVOV integrals in the first novov elements.
+    //   We just copy them — no re-transformation needed.
+    // -------------------------------------------------------
+    real_t* d_eri_ovov = gansu::tracked_syclMalloc<real_t>(novov, workq);
+    workq.memcpy(d_eri_ovov, d_eri_ao, novov * sizeof(real_t)).wait();
+
+    // -------------------------------------------------------
+    // Step 2: T2 amplitudes and T2_tilde
+    //   t_{ij}^{ab} = (ia|jb) / D_{ijab}
+    //   t̃_{ij}^{ab} = 2*t - t(swap a,b)
+    // -------------------------------------------------------
+    real_t* d_T2 = gansu::tracked_syclMalloc<real_t>(novov, workq);
+    real_t* d_T2tilde = gansu::tracked_syclMalloc<real_t>(novov, workq);
+
+    // Copy orbital energies to host for denominator computation
+    std::vector<real_t> h_eps(nmo);
+    workq.memcpy(h_eps.data(), d_eps, nmo * sizeof(real_t)).wait();
+
+    // Compute T2 and T2tilde on host (small enough for STO-3G/cc-pVDZ)
+    std::vector<real_t> h_ovov(novov), h_T2(novov), h_T2tilde(novov);
+    workq.memcpy(h_ovov.data(), d_eri_ovov, novov * sizeof(real_t)).wait();
+
+    for (int i = 0; i < nocc; i++) {
+        for (int a = 0; a < nvir; a++) {
+            for (int j = 0; j < nocc; j++) {
+                for (int b = 0; b < nvir; b++) {
+                    const size_t idx = ((size_t)i * nvir + a) * nocc * nvir + (size_t)j * nvir + b;
+                    const size_t idx_swap = ((size_t)i * nvir + b) * nocc * nvir + (size_t)j * nvir + a;
+                    const real_t D = h_eps[i] + h_eps[j] - h_eps[nocc + a] - h_eps[nocc + b];
+                    h_T2[idx] = h_ovov[idx] / D;
+                    h_T2tilde[idx] = 2.0 * h_ovov[idx] / D - h_ovov[idx_swap] / D;
+                }
+            }
+        }
+    }
+    workq.memcpy(d_T2, h_T2.data(), novov * sizeof(real_t)).wait();
+    workq.memcpy(d_T2tilde, h_T2tilde.data(), novov * sizeof(real_t)).wait();
+
+    // Diagnostic: T2 and OVOV norms
+    {
+        double t2_norm = 0, t2t_norm = 0, ovov_norm = 0;
+        for (auto v : h_T2) t2_norm += v * v;
+        for (auto v : h_T2tilde) t2t_norm += v * v;
+        for (auto v : h_ovov) ovov_norm += v * v;
+        std::cout << "    |T2| = " << std::sqrt(t2_norm)
+                  << ", |T2tilde| = " << std::sqrt(t2t_norm)
+                  << ", |OVOV| = " << std::sqrt(ovov_norm) << std::endl;
+    }
+
+    // -------------------------------------------------------
+    // Step 3: Unrelaxed MP2 density (MO basis)
+    //   P_ij = -2 Σ_{kab} T̃_{ik}^{ab} T_{jk}^{ab}
+    //   P_ab =  2 Σ_{ijc} T̃_{ij}^{ac} T_{ij}^{bc}
+    //
+    //   P_oo(i,j) = -Σ_{kab} T̃(i,a,k,b) * T(j,a,k,b)
+    //   P_vv(a,b) =  Σ_{ijc} T̃(i,a,j,c) * T(i,b,j,c)
+    //
+    //   T2 layout: T2[i*nvir*nocc*nvir + a*nocc*nvir + j*nvir + b]
+    //   Reshape as mat(nocc, nvir*nocc*nvir) for P_oo via DGEMM.
+    // -------------------------------------------------------
+    real_t* d_P_oo = gansu::tracked_syclMalloc<real_t>((size_t)nocc * nocc, workq);
+
+    // P_oo = -1 * T̃_mat × T_mat^T, where both are (nocc, nvir*nocc*nvir) in row-major
+    // cuBLAS col-major: P_cm(nocc,nocc) = -1 * T_cm^T(nocc,N) × T̃_cm(N,nocc)
+    {
+        const double minus_one = -1.0;
+        const int N = (int)(nvir * nocc * nvir);
+        oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+            nocc, nocc, N,
+            minus_one, d_T2, N,
+            d_T2tilde, N,
+            zero, d_P_oo, nocc);
+/*
+        cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    nocc, nocc, N,
+                    &minus_one, d_T2, N,
+                    d_T2tilde, N,
+                    &zero, d_P_oo, nocc);
+*/
+    }
+
+    // P_vv(a,b) = Σ_{ijc} T̃(i,a,j,c) * T(i,b,j,c)
+    // Compute on host (requires permuted layout for DGEMM)
+    std::vector<real_t> h_P_vv(nvir * nvir, 0.0);
+    for (int a = 0; a < nvir; a++) {
+        for (int b = 0; b < nvir; b++) {
+            real_t sum = 0.0;
+            for (int i = 0; i < nocc; i++) {
+                for (int j = 0; j < nocc; j++) {
+                    for (int c = 0; c < nvir; c++) {
+                        const size_t idx_ac = ((size_t)i * nvir + a) * nocc * nvir + (size_t)j * nvir + c;
+                        const size_t idx_bc = ((size_t)i * nvir + b) * nocc * nvir + (size_t)j * nvir + c;
+                        sum += h_T2tilde[idx_ac] * h_T2[idx_bc];
+                    }
+                }
+            }
+            h_P_vv[a * nvir + b] = sum;
+        }
+    }
+    real_t* d_P_vv = gansu::tracked_syclMalloc<real_t>((size_t)nvir * nvir, workq);
+    workq.memcpy(d_P_vv, h_P_vv.data(), nvir * nvir * sizeof(real_t)).wait();
+
+    // Diagnostic: print P_oo and P_vv elements for PySCF comparison
+    {
+        std::vector<real_t> h_Poo(nocc * nocc);
+        workq.memcpy(h_Poo.data(), d_P_oo, nocc * nocc * sizeof(real_t)).wait();
+        double poo_norm = 0, pvv_norm = 0;
+        for (auto v : h_Poo) poo_norm += v * v;
+        for (auto v : h_P_vv) pvv_norm += v * v;
+        std::cout << "    |P_oo| = " << std::sqrt(poo_norm) << ", |P_vv| = " << std::sqrt(pvv_norm) << std::endl;
+        std::cout << "    P_oo diag:";
+        for (int i = 0; i < nocc; i++) std::cout << " " << h_Poo[i * nocc + i];
+        std::cout << std::endl;
+        std::cout << "    P_vv diag:";
+        for (int a = 0; a < nvir; a++) std::cout << " " << h_P_vv[a * nvir + a];
+        std::cout << std::endl;
+    }
+    std::cout << "    Unrelaxed density computed." << std::endl;
+
+    // -------------------------------------------------------
+    // Step 4: Z-vector equation (canonical HF)
+    //   Xvo(a,i) = vhf_mo(a,i) + I(i,a) - I(a,i)
+    //   where vhf = (2J-K) response from unrelaxed density, scaled by 2
+    //   z(a,i) = Xvo(a,i) / (ε_a - ε_i)
+    // -------------------------------------------------------
+    // Copy P_oo to host (needed here and in Step 5)
+    std::vector<real_t> h_P_oo(nocc * nocc);
+    workq.memcpy(h_P_oo.data(), d_P_oo, nocc * nocc * sizeof(real_t)).wait();
+
+    // Build unrelaxed density in AO for vhf computation
+    std::vector<real_t> h_dm1_unrelaxed_MO(nmo * nmo, 0.0);
+    for (int i = 0; i < nocc; i++)
+        for (int j = 0; j < nocc; j++)
+            h_dm1_unrelaxed_MO[i * nmo + j] = h_P_oo[i * nocc + j] + h_P_oo[j * nocc + i];
+    for (int a = 0; a < nvir; a++)
+        for (int b = 0; b < nvir; b++)
+            h_dm1_unrelaxed_MO[(a + nocc) * nmo + (b + nocc)] = h_P_vv[a * nvir + b] + h_P_vv[b * nvir + a];
+
+    // Compute vhf_MO(a,i) on host using full MO ERI.
+    // AO ERI was overwritten by MP2, so rebuild full MO ERI from scratch.
+    // For small molecules this is acceptable (nmo^4 storage).
+    rhf_.get_coefficient_matrix().toHost();
+    const real_t* h_C = rhf_.get_coefficient_matrix().host_ptr();
+
+    // Rebuild AO ERI on host from scratch using int2e computation
+    // Actually, use get_eri_matrix_host which may have AO ERI cached
+    // Since eri_matrix_ is overwritten, we need to recompute AO ERI.
+    // For now, compute full MO ERI via a fresh AO→MO transform.
+    // Precompute the AO ERI again (stored in eri_matrix_)
+    precomputation();
+
+    // Now eri_matrix_ has fresh AO ERI. Build full MO ERI.
+    real_t* d_eri_mo_full = build_mo_eri(d_C, nmo);
+    std::vector<real_t> h_eri_mo(nmo * nmo * nmo * nmo);
+    workq.memcpy(h_eri_mo.data(), d_eri_mo_full, h_eri_mo.size() * sizeof(real_t)).wait();
+    gansu::tracked_syclFree(d_eri_mo_full);
+
+    // Compute vhf_MO(p,q) = Σ_{rs} dm1(r,s) * [2*(pq|rs) - (ps|rq)]
+    // dm1 only has oo and vv blocks
+    std::vector<real_t> h_vhf_MO(nmo * nmo, 0.0);
+    auto eri4 = [&](int p, int q, int r, int s) -> real_t {
+        return h_eri_mo[((size_t)p * nmo + q) * nmo * nmo + (size_t)r * nmo + s];
+    };
+    for (int p = 0; p < nmo; p++) {
+        for (int q = 0; q < nmo; q++) {
+            real_t val = 0.0;
+            // oo block
+            for (int j = 0; j < nocc; j++)
+                for (int k = 0; k < nocc; k++) {
+                    real_t dm = h_dm1_unrelaxed_MO[j * nmo + k];
+                    if (fabs(dm) < 1e-15) continue;
+                    val += dm * (2.0 * eri4(p, q, j, k) - eri4(p, k, j, q));
+                }
+            // vv block
+            for (int c = 0; c < nvir; c++)
+                for (int d = 0; d < nvir; d++) {
+                    real_t dm = h_dm1_unrelaxed_MO[(c+nocc) * nmo + (d+nocc)];
+                    if (fabs(dm) < 1e-15) continue;
+                    val += dm * (2.0 * eri4(p, q, c+nocc, d+nocc) - eri4(p, d+nocc, c+nocc, q));
+                }
+            h_vhf_MO[p * nmo + q] = val;  // (2J-K) convention — will be halved for CPHF
+        }
+    }
+
+    // I_oo(i,j) = Σ_{akb} T̃(i,a,k,b) × (ja|kb)  [OVOV integrals]
+    // I_vv(a,b) = Σ_{ijc} T̃(i,a,j,c) × (ib|jc)
+    // Used in both W matrix (Step 6) and Z-vector RHS.
+    std::vector<real_t> h_I_oo(nocc * nocc, 0.0);
+    std::vector<real_t> h_I_vv(nvir * nvir, 0.0);
+    for (int i = 0; i < nocc; i++) {
+        for (int j = 0; j < nocc; j++) {
+            real_t sum = 0.0;
+            for (int a = 0; a < nvir; a++)
+                for (int k = 0; k < nocc; k++)
+                    for (int b = 0; b < nvir; b++) {
+                        const size_t idx_iakb = ((size_t)i * nvir + a) * nocc * nvir + (size_t)k * nvir + b;
+                        const size_t idx_jakb = ((size_t)j * nvir + a) * nocc * nvir + (size_t)k * nvir + b;
+                        sum += h_T2tilde[idx_iakb] * h_ovov[idx_jakb];
+                    }
+            h_I_oo[i * nocc + j] = sum;
+        }
+    }
+    for (int a = 0; a < nvir; a++) {
+        for (int b = 0; b < nvir; b++) {
+            real_t sum = 0.0;
+            for (int i = 0; i < nocc; i++)
+                for (int j = 0; j < nocc; j++)
+                    for (int c = 0; c < nvir; c++) {
+                        const size_t idx_iajc = ((size_t)i * nvir + a) * nocc * nvir + (size_t)j * nvir + c;
+                        const size_t idx_ibjc = ((size_t)i * nvir + b) * nocc * nvir + (size_t)j * nvir + c;
+                        sum += h_T2tilde[idx_iajc] * h_ovov[idx_ibjc];
+                    }
+            h_I_vv[a * nvir + b] = sum;
+        }
+    }
+
+    // Coupled-Perturbed HF (CPHF) Z-vector solve.
+    // Full equation: (diag(ε_a - ε_i) + A) * z = -Xvo
+    // where A_{ai,bj} = 4*(ai|bj) - (ab|ij) - (aj|bi) is the RHF orbital Hessian.
+    // Xvo(a,i) = vhf_MO(a+nocc, i)
+    // Note: The T2-derived Lagrangian (L1, L2) enters through the 2-RDM
+    // (sep(P_unrelaxed) + Gamma^T2), NOT through the CPHF RHS.
+    const int nvo = nvir * nocc;
+    std::vector<real_t> h_z(nvo, 0.0);
+
+    // Build RHS: Xvo = 0.5 * vhf_MO(vo) [J - 0.5K convention, matching PySCF]
+    // vhf_MO is (2J-K); PySCF uses (J-0.5K) = 0.5*(2J-K)
+    std::vector<real_t> h_Xvo(nvo, 0.0);
+    for (int a = 0; a < nvir; a++)
+        for (int i = 0; i < nocc; i++)
+            h_Xvo[a * nocc + i] = 0.5 * h_vhf_MO[(a + nocc) * nmo + i];
+
+    // Build M = diag(ε_a - ε_i) + A (CPHF matrix, PySCF convention)
+    // A_{ai,bj} = 2*(a+n,i|b+n,j) - 0.5*(a+n,b+n|i,j) - 0.5*(a+n,j|b+n,i)
+    // This matches PySCF's (J - 0.5K) convention for the orbital Hessian.
+    std::vector<real_t> h_M(nvo * nvo, 0.0);
+    for (int a = 0; a < nvir; a++) {
+        for (int i = 0; i < nocc; i++) {
+            int ai = a * nocc + i;
+            for (int b = 0; b < nvir; b++) {
+                for (int j = 0; j < nocc; j++) {
+                    int bj = b * nocc + j;
+                    real_t A_val = 2.0 * eri4(a + nocc, i, b + nocc, j)
+                                 - 0.5 * eri4(a + nocc, b + nocc, i, j)
+                                 - 0.5 * eri4(a + nocc, j, b + nocc, i);
+                    // Column-major: M[ai, bj] stored at h_M[ai + bj*nvo]
+                    h_M[ai + bj * nvo] = A_val;
+                    if (ai == bj)
+                        h_M[ai + bj * nvo] += (h_eps[nocc + a] - h_eps[i]);
+                }
+            }
+        }
+    }
+
+    // Solve M * z = -Xvo using Eigen
+    {
+        Eigen::Map<Eigen::MatrixXd> M(h_M.data(), nvo, nvo);
+        Eigen::VectorXd rhs(nvo);
+        for (int k = 0; k < nvo; k++) rhs(k) = -h_Xvo[k];
+        Eigen::VectorXd z = M.colPivHouseholderQr().solve(rhs);
+        h_z.resize(nvo);
+        for (int k = 0; k < nvo; k++) h_z[k] = z(k);
+    }
+
+    {
+        double z_norm = 0;
+        for (auto v : h_z) z_norm += v * v;
+        std::cout << "    |z| (CPHF) = " << std::sqrt(z_norm) << " (PySCF: 0.000784)" << std::endl;
+    }
+
+    // -------------------------------------------------------
+    // Step 5: Build relaxed density in MO basis → transform to AO
+    //   dm1mo: MP2 correction to 1-RDM (no factor 2, no HF part)
+    //   P_MO = D_HF_MO + 2*dm1mo  (factor 2 for spin-sum, matching PySCF dm1p)
+    // -------------------------------------------------------
+    // First build dm1mo (used for W matrix, factor-1)
+    std::vector<real_t> h_dm1mo(nmo * nmo, 0.0);
+    for (int i = 0; i < nocc; i++)
+        for (int j = 0; j < nocc; j++)
+            h_dm1mo[i * nmo + j] = h_P_oo[i * nocc + j] + h_P_oo[j * nocc + i];
+    for (int a = 0; a < nvir; a++)
+        for (int b = 0; b < nvir; b++)
+            h_dm1mo[(a + nocc) * nmo + (b + nocc)] = h_P_vv[a * nvir + b] + h_P_vv[b * nvir + a];
+    for (int a = 0; a < nvir; a++)
+        for (int i = 0; i < nocc; i++) {
+            h_dm1mo[(a + nocc) * nmo + i] = h_z[a * nocc + i];
+            h_dm1mo[i * nmo + (a + nocc)] = h_z[a * nocc + i];
+        }
+
+    // Diagnostic: dm1mo norm (PySCF: 0.04174 with z-vector)
+    {
+        double dm1_norm = 0;
+        for (auto v : h_dm1mo) dm1_norm += v * v;
+        std::cout << "    |dm1mo| = " << std::sqrt(dm1_norm) << " (PySCF: 0.02903)" << std::endl;
+    }
+
+    // Build P_MO = D_HF_MO + dm1mo (factor 1, for 1-el gradient)
+    // PySCF: dm1 = D_HF + dm1_ao (1-el uses this)
+    std::vector<real_t> h_P_MO(nmo * nmo, 0.0);
+    for (int i = 0; i < nocc; i++) h_P_MO[i * nmo + i] = 2.0;
+    for (int p = 0; p < nmo; p++)
+        for (int q = 0; q < nmo; q++)
+            h_P_MO[p * nmo + q] += h_dm1mo[p * nmo + q];
+
+    // Transform P_MO to AO: P_AO = C × P_MO × C^T
+    real_t* d_P_MO = gansu::tracked_syclMalloc<real_t>(nao2, workq);
+    real_t* d_tmp = gansu::tracked_syclMalloc<real_t>(nao2, workq);
+    workq.memcpy(d_P_MO, h_P_MO.data(), nao2 * sizeof(real_t)).wait();
+
+    // P_AO = C × P_MO × C^T (row-major)
+    // cuBLAS: tmp = P_MO_cm × C_cm = (C_rm^T × P_rm^T)  -- but we need C × P × C^T
+    // In row-major: tmp = C × P_MO (nao × nmo × nmo × nmo = nao × nmo)
+    // Then P_AO = tmp × C^T
+    // cuBLAS col-major: C_rm → C^T_cm, P_rm → P^T_cm
+    // tmp_cm = C^T_cm × P^T_cm = (P × C^T)^T_cm   ... complex
+    // Simpler: use gpu::matrixMatrixProduct which handles row-major
+    gpu::matrixMatrixProduct(d_C, d_P_MO, d_tmp, nao, false, false);  // tmp = C × P_MO
+    gpu::matrixMatrixProduct(d_tmp, d_C, d_P_eff, nao, false, true);  // P_eff = tmp × C^T
+
+    // Build unrelaxed density for 2-electron term (NO z-vector)
+    // PySCF's make_rdm2() uses unrelaxed dm1 for the separable 2-PDM.
+    // The z-vector response enters only through 1-el and overlap terms.
+    {
+        std::vector<real_t> h_P_MO_2el(nmo * nmo, 0.0);
+        for (int i = 0; i < nocc; i++) h_P_MO_2el[i * nmo + i] = 2.0;
+        // Add oo and vv blocks (unrelaxed), but NOT ov block (z-vector)
+        for (int i = 0; i < nocc; i++)
+            for (int j = 0; j < nocc; j++)
+                h_P_MO_2el[i * nmo + j] += h_P_oo[i * nocc + j] + h_P_oo[j * nocc + i];
+        for (int a = 0; a < nvir; a++)
+            for (int b = 0; b < nvir; b++)
+                h_P_MO_2el[(a + nocc) * nmo + (b + nocc)] += h_P_vv[a * nvir + b] + h_P_vv[b * nvir + a];
+        workq.memcpy(d_P_MO, h_P_MO_2el.data(), nao2 * sizeof(real_t)).wait();
+        gpu::matrixMatrixProduct(d_C, d_P_MO, d_tmp, nao, false, false);
+        gpu::matrixMatrixProduct(d_tmp, d_C, d_P_2el, nao, false, true);
+    }
+
+    std::cout << "    Relaxed density in AO basis." << std::endl;
+
+    // -------------------------------------------------------
+    // Step 6: Energy-weighted density W
+    //   W_MO(p,q) = (ε_p + ε_q)/2 × P_total(p,q)
+    //   where P_total = D_HF (2*δ_ij) + dm1mo (MP2 correction).
+    // -------------------------------------------------------
+    std::vector<real_t> h_W_MO(nmo * nmo, 0.0);
+
+    // HF energy-weighted density: W_HF(i,i) = 2*ε_i
+    for (int i = 0; i < nocc; i++)
+        h_W_MO[i * nmo + i] = 2.0 * h_eps[i];
+
+    // MP2 correction: ε_q × dm1mo(p,q)
+    for (int p = 0; p < nmo; p++)
+        for (int q = 0; q < nmo; q++)
+            h_W_MO[p * nmo + q] += h_eps[q] * h_dm1mo[p * nmo + q];
+
+    // Note: Lagrangian I terms (I_oo, I_vv) are NOT added to W here.
+    // They enter the gradient through the 2-RDM (cross term in sep(P_unrelaxed))
+    // rather than through the overlap derivative. Adding them to W would
+    // double-count their contribution.
+    // TODO: Verify this against PySCF's exact dme0 construction.
+
+    // Symmetrize: W = (W + W^T) / 2
+    for (int p = 0; p < nmo; p++)
+        for (int q = p + 1; q < nmo; q++) {
+            real_t avg = 0.5 * (h_W_MO[p * nmo + q] + h_W_MO[q * nmo + p]);
+            h_W_MO[p * nmo + q] = avg;
+            h_W_MO[q * nmo + p] = avg;
+        }
+
+    real_t* d_W_MO = gansu::tracked_syclMalloc<real_t>(nao2, workq);
+    workq.memcpy(d_W_MO, h_W_MO.data(), nao2 * sizeof(real_t)).wait();
+
+    gpu::matrixMatrixProduct(d_C, d_W_MO, d_tmp, nao, false, false);
+    gpu::matrixMatrixProduct(d_tmp, d_C, d_W_eff, nao, false, true);
+
+    // -------------------------------------------------------
+    // Step 7: Non-separable 2-PDM: Γ^T2_{μνλσ} = Σ_{ijab} C_{μi} C_{ν,a+n} T̃_{ij}^{ab} C_{λj} C_{σ,b+n}
+    //   Build symmetrized AO 4-index density for ERI derivative contraction.
+    //   Symmetrized for 8-fold ERI symmetry: (μν|λσ) = (νμ|λσ) = (μν|σλ) = (λσ|μν) etc.
+    // -------------------------------------------------------
+    {
+        // Get C on host
+        rhf_.get_coefficient_matrix().toHost();
+        const real_t* h_C = rhf_.get_coefficient_matrix().host_ptr();
+        const size_t nao4 = nao2 * nao2;
+
+        // Build Γ^T2 on host (nao^4 elements)
+        std::vector<real_t> h_Gamma(nao4, 0.0);
+
+        // Γ(μ,ν,λ,σ) = Σ_{ijab} C(μ,i) C(ν,a+nocc) T̃(i,a,j,b) C(λ,j) C(σ,b+nocc)
+        // Use efficient contraction: for each (i,j), form rank-1 × T̃-contracted outer product
+        for (int i = 0; i < nocc; i++) {
+            for (int j = 0; j < nocc; j++) {
+                // Q^{ij}(ν,σ) = Σ_{ab} T̃_{ij}^{ab} C(ν,a+nocc) C(σ,b+nocc)
+                // First: t̃_ab = T̃(i,a,j,b) for this (i,j)
+                for (int a = 0; a < nvir; a++) {
+                    for (int b = 0; b < nvir; b++) {
+                        const size_t t_idx = ((size_t)i * nvir + a) * nocc * nvir + (size_t)j * nvir + b;
+                        real_t t_ab = h_T2tilde[t_idx];
+                        if (fabs(t_ab) < 1e-15) continue;
+                        // Add contribution to Γ: t_ab * C(μ,i)*C(ν,a+n)*C(λ,j)*C(σ,b+n)
+                        for (int mu = 0; mu < nao; mu++) {
+                            real_t Cmi = h_C[mu * nao + i];
+                            if (fabs(Cmi) < 1e-15) continue;
+                            real_t Cmi_t = Cmi * t_ab;
+                            for (int nu = 0; nu < nao; nu++) {
+                                real_t CnA = h_C[nu * nao + (a + nocc)];
+                                if (fabs(CnA) < 1e-15) continue;
+                                real_t CnA_Cmi_t = CnA * Cmi_t;
+                                for (int la = 0; la < nao; la++) {
+                                    real_t ClJ = h_C[la * nao + j];
+                                    if (fabs(ClJ) < 1e-15) continue;
+                                    real_t factor = CnA_Cmi_t * ClJ;
+                                    for (int si = 0; si < nao; si++) {
+                                        h_Gamma[((size_t)mu * nao + nu) * nao2 + la * nao + si]
+                                            += factor * h_C[si * nao + (b + nocc)];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4-fold symmetrize for ERI symmetry: (μν|λσ)=(νμ|λσ)=(μν|σλ)=(νμ|σλ)
+        std::vector<real_t> h_Gamma_sym(nao4, 0.0);
+        for (int mu = 0; mu < nao; mu++) {
+            for (int nu = 0; nu < nao; nu++) {
+                for (int la = 0; la < nao; la++) {
+                    for (int si = 0; si < nao; si++) {
+                        const size_t i0 = ((size_t)mu*nao + nu)*nao2 + la*nao + si;  // (μν|λσ)
+                        const size_t i1 = ((size_t)nu*nao + mu)*nao2 + la*nao + si;  // (νμ|λσ)
+                        const size_t i2 = ((size_t)mu*nao + nu)*nao2 + si*nao + la;  // (μν|σλ)
+                        const size_t i3 = ((size_t)nu*nao + mu)*nao2 + si*nao + la;  // (νμ|σλ)
+                        h_Gamma_sym[i0] = 0.25 * (
+                            h_Gamma[i0] + h_Gamma[i1] + h_Gamma[i2] + h_Gamma[i3]);
+                    }
+                }
+            }
+        }
+        // gamma_4idx = Γ^T2_sym only.
+        // The kernel computes sep(P_relaxed) + gamma_4idx.
+        // Since P_relaxed = D_HF + ΔP (full relaxed 1-RDM), sep(P_relaxed)
+        // already includes sep(D_HF) + cross(D_HF, ΔP) + sep(ΔP).
+        // The full 2-RDM is sep(P_total) + Γ^T2 (cumulant), so gamma_4idx = Γ^T2.
+        // No sep(ΔP) subtraction needed.
+        workq.memcpy(d_Gamma_eff, h_Gamma_sym.data(), nao4 * sizeof(real_t)).wait();
+    }
+
+    // Cleanup
+    gansu::tracked_syclFree(d_eri_ovov);
+    gansu::tracked_syclFree(d_T2);
+    gansu::tracked_syclFree(d_T2tilde);
+    gansu::tracked_syclFree(d_P_oo);
+    gansu::tracked_syclFree(d_P_vv);
+    gansu::tracked_syclFree(d_P_MO);
+    gansu::tracked_syclFree(d_W_MO);
+    gansu::tracked_syclFree(d_tmp);
+
+    std::cout << "  [MP2 Gradient] Effective densities ready." << std::endl;
+}
+
+
+// ============================================================
+//  Direct MP2: compute MP2 energy without storing nao^4 AO ERI
+//
+//  Algorithm (block over occupied index j):
+//    For each j-block [j_start, j_start + block_j):
+//      1. Half-transform: H(mu,nu,la,j~) = sum_sigma (mu nu|la sigma) C(sigma,j~)
+//         Memory: nao^3 * block_j  (GPU kernel: RysERI_half_transform)
+//      2. Contract mu -> i: K(i,nu,la,j~) = sum_mu C(mu,i) * H(mu,nu,la,j~)
+//         Memory: nocc * nao^2 * block_j  (cublasDgemm)
+//      3. Contract nu -> a: L(i,a,la,j~) = sum_nu C(nu,a+nocc) * K(i,nu,la,j~)
+//         Memory: nocc * nvir * nao * block_j  (cublasDgemm)
+//      4. Contract la -> b: V(i,a,b,j~) = sum_la C(la,b+nocc) * L(i,a,la,j~)
+//         Memory: nocc * nvir * nvir * block_j  (cublasDgemm)
+//      5. Accumulate: E += sum_{i,a,b,j} V(ia|jb)(2*V(ia|jb)-V(ib|ja)) / D_ijab
+//
+//  Memory peak: nao^3 * block_j (Step 1 buffer)
+//  Total integral evaluations: ceil(nocc / block_j) full AO integral passes
+//
+// ============================================================
+//  Hash ERI MP2: COO → dense OVOV → MP2 energy
+// ============================================================
+// COO → dense AO ERI expansion kernel
+SYCL_EXTERNAL void hash_coo_to_dense_kernel(sycl::nd_item<1> item,
+    const unsigned long long* __restrict__ g_coo_keys,
+    const double* __restrict__ g_coo_values,
+    const size_t num_entries,
+    double* __restrict__ g_eri_dense,
+    const int nao)
+{
+    const size_t tid = item.get_global_linear_id();
+    if (tid >= num_entries) return;
+
+    const unsigned long long key = g_coo_keys[tid];
+    const double val = g_coo_values[tid];
+    if (fabs(val) < 1e-18) return;
+
+    int mu = (int)((key >> 48) & 0xFFFF);
+    int nu = (int)((key >> 32) & 0xFFFF);
+    int la = (int)((key >> 16) & 0xFFFF);
+    int si = (int)(key & 0xFFFF);
+
+    const size_t nao2 = (size_t)nao * nao;
+    // Expand 8-fold symmetry
+    struct Perm { int a, b, c, d; };
+    Perm perms[8] = {
+        {mu,nu,la,si}, {nu,mu,la,si}, {mu,nu,si,la}, {nu,mu,si,la},
+        {la,si,mu,nu}, {si,la,mu,nu}, {la,si,nu,mu}, {si,la,nu,mu}
+    };
+    for (int p = 0; p < 8; p++) {
+        size_t idx = ((size_t)perms[p].a*nao + perms[p].b)*nao2 + perms[p].c*nao + perms[p].d;
+        g_eri_dense[idx] = val;  // Direct write (no race: each permutation maps to unique index)
+    }
+}
+
+// Forward declarations (hash_half_transform.cu) — in gansu namespace (same as this file)
+SYCL_EXTERNAL void hash_half_transform_compact_kernel(const sycl::nd_item<1> item,
+    const unsigned long long* g_coo_keys, const double* g_coo_values, size_t num_entries,
+    const double* g_C, double* g_half, int nao, int j_start, int block_j);
+SYCL_EXTERNAL void hash_half_transform_indexed_kernel(const sycl::nd_item<1> item,
+    const unsigned long long* g_hash_keys, const double* g_hash_values,
+    const size_t* g_nonzero_indices, size_t num_nonzero,
+    const double* g_C, double* g_half, int nao, int j_start, int block_j);
+SYCL_EXTERNAL void hash_half_transform_fullscan_kernel(const sycl::nd_item<1> item,
+    const unsigned long long* g_hash_keys, const double* g_hash_values, size_t hash_capacity,
+    const double* g_C, double* g_half, int nao, int j_start, int block_j);
+
+real_t ERI_Hash_RHF::compute_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+
+    const int nao = rhf_.get_num_basis();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = nao - nocc;
+    const real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
+
+    // Determine block_j (same as Direct MP2)
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem,workq);
+    const size_t nao3 = (size_t)nao * nao * nao;
+    int block_j = std::max(1, (int)(free_mem * 6 / 10 / (nao3 * sizeof(real_t))));
+    block_j = std::min(block_j, nocc);
+    if (block_j > 8) block_j = 8;
+
+    const char* method_name = (hash_fock_method_ == HashFockMethod::Compact) ? "Compact" :
+                              (hash_fock_method_ == HashFockMethod::Indexed) ? "Indexed" : "Fullscan";
+    std::cout << "  [Hash MP2 / " << method_name << "] nao=" << nao << " nocc=" << nocc
+              << " nvir=" << nvir << " nnz=" << num_entries_ << " block_j=" << block_j << std::endl;
+
+    // Allocate buffers (same as Direct MP2)
+    real_t* d_half = tracked_syclMalloc<real_t>(nao3 * block_j, workq);
+    real_t* d_Ki = tracked_syclMalloc<real_t>((size_t)nao * nao * block_j, workq);
+    real_t* d_Li = tracked_syclMalloc<real_t>((size_t)nvir * nao * block_j, workq);
+    real_t* d_V = tracked_syclMalloc<real_t>((size_t)nocc * nvir * nvir * block_j, workq);
+
+    real_t* d_E = tracked_syclMalloc<real_t>(1, workq);
+    workq.memset(d_E, 0, sizeof(real_t));
+
+    const double alpha = 1.0, beta_zero = 0.0;
+
+    for (int j_start = 0; j_start < nocc; j_start += block_j) {
+        int bj = std::min(block_j, nocc - j_start);
+
+        // Step 1: Half-transform via Hash lookup (replaces on-the-fly Rys computation)
+        workq.memset(d_half, 0, nao3 * bj * sizeof(real_t));
+        {
+            const int threads = 256;
+            if (hash_fock_method_ == HashFockMethod::Compact) {
+                const int blocks = ((int)num_entries_ + threads - 1) / threads;
+                workq.submit([&](sycl::handler& cgh) {
+                auto keys = d_coo_keys_;
+                auto values = d_coo_values_;
+                auto n = num_entries_;
+                cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                    [=](sycl::nd_item<1> item) { 
+                        hash_half_transform_compact_kernel(item,
+                            keys, values, n,
+                            d_C, d_half, nao, j_start, bj);
+                    });
+                });
+            } else if (hash_fock_method_ == HashFockMethod::Indexed) {
+                const int blocks = ((int)num_nonzero_ + threads - 1) / threads;
+                workq.submit([&](sycl::handler& cgh) {
+                auto keys = d_hash_keys_;
+                auto values = d_hash_values_;
+                auto indices = d_nonzero_indices_;
+                auto n = num_nonzero_;
+                cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                    [=](sycl::nd_item<1> item) { 
+                        hash_half_transform_indexed_kernel(item,
+                            keys, values,
+                            indices, n,
+                            d_C, d_half, nao, j_start, bj);
+                    });
+                });
+            } else { // Fullscan
+                const size_t capacity = hash_capacity_mask_ + 1;
+                const int blocks = ((int)capacity + threads - 1) / threads;
+                workq.submit([&](sycl::handler& cgh) {
+                auto keys = d_hash_keys_;
+                auto values = d_hash_values_;
+                cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                    [=](sycl::nd_item<1> item) { 
+                        hash_half_transform_fullscan_kernel(item,
+                            keys, values, capacity,
+                            d_C, d_half, nao, j_start, bj);
+                    });
+                });
+            }
+            workq.wait();
+        }
+
+        // Steps 2-4: DGEMM chain (identical to Direct MP2)
+        {
+using namespace oneapi::mkl;
+            const size_t M_nao2bj = (size_t)nao * nao * bj;
+            const size_t M_naobj = (size_t)nao * bj;
+
+            for (int i = 0; i < nocc; i++) {
+                blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
+                    M_nao2bj, 1, nao, alpha,
+                    d_half, M_nao2bj, d_C + i, nao,
+                    beta_zero, d_Ki, M_nao2bj);
+
+                blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
+                    M_naobj, nvir, nao, alpha,
+                    d_Ki, M_naobj, d_C + nocc, nao,
+                    beta_zero, d_Li, M_naobj);
+
+                for (int a = 0; a < nvir; a++) {
+                    oneapi::mkl::blas::column_major::gemm(workq, oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                        bj, nvir, nao, alpha,
+                        d_Li + (size_t)a * nao * bj, bj,
+                        d_C + nocc, nao,
+                        beta_zero,
+                        d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
+                }
+            }
+        }
+
+        // Step 5: MP2 energy accumulation
+        size_t total = (size_t)nocc * nvir * nocc * nvir;
+        size_t local = 1024;
+        size_t global = ((total + local - 1) / local) * local;
+        workq.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(global, local),
+                [=](sycl::nd_item<1> item) {
+                    mp2_stored_kernel_ovov_direct(
+                        item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
+                });
+        });
+/*
++        mp2_stored_kernel_ovov_direct<<<(nocc*nvir*nocc*nvir + 1023)/1024, dim3(32,32)>>>(
++            d_E, d_V, d_eps, nocc, nvir, j_start, bj);
++        cudaDeviceSynchronize();
+*/
+    }
+    real_t h_E = 0.0;
+    workq.memcpy(&h_E, d_E, sizeof(real_t)).wait();
+    std::cout << "h_E: " << std::setprecision(12) << h_E << std::endl;
+
+    tracked_syclFree(d_half);
+    tracked_syclFree(d_Ki);
+    tracked_syclFree(d_Li);
+    tracked_syclFree(d_V);
+    tracked_syclFree(d_E);
+
+    return h_E;
+}
+
+//  NOTE: Uses Rys quadrature for all angular momenta (no s/p specialization).
+//        TODO: GPU最適化 — s/p特化カーネルの追加、block_jの自動調整
+// ============================================================
+real_t ERI_Direct_RHF::compute_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+    const int nao = rhf_.get_num_basis();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = nao - nocc;
+    const real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
+
+    // --- Determine block size from available GPU memory ---
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, workq);
+    const size_t nao3 = (size_t)nao * nao * nao;
+    // Reserve memory for H (nao^3 * block_j) + intermediates
+    // Use at most 60% of free memory for H
+    int block_j = std::max(1, (int)(free_mem * 6 / 10 / (nao3 * sizeof(real_t))));
+    block_j = std::min(block_j, nocc);
+    if (block_j > 8) block_j = 8; // Cap for reasonable # of atomicAdd per integral
+
+    std::cout << "  [Direct MP2] nao=" << nao << " nocc=" << nocc << " nvir=" << nvir
+              << " block_j=" << block_j << std::endl;
+
+    // --- Recompute unsorted Schwarz factors ---
+    const auto& shell_type_infos = hf_.get_shell_type_infos();
+    const auto& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
+    DeviceHostMemory<real_t> schwarz_unsorted(hf_.get_num_primitive_shell_pairs());
+    gpu::computeSchwarzUpperBounds(
+        shell_type_infos, shell_pair_type_infos,
+        hf_.get_primitive_shells().device_ptr(),
+        hf_.get_boys_grid().device_ptr(),
+        hf_.get_cgto_normalization_factors().device_ptr(),
+        schwarz_unsorted.device_ptr(), false);
+
+    // --- Allocate buffers ---
+    // Steps 2-3-4 are fused per occupied orbital i to minimize memory.
+    real_t* d_half = nullptr;    // H(mu,nu,la,j~): nao^3 * block_j
+    real_t* d_Ki = nullptr;      // K_i(nu,la,j~):  nao^2 * block_j  (per i)
+    real_t* d_Li = nullptr;      // L_i(a,la,j~):   nvir * nao * block_j  (per i)
+    real_t* d_V = nullptr;       // V(i,a,b,j~):    nocc * nvir * nvir * block_j
+    real_t* d_E = nullptr;       // scalar energy accumulator
+
+    d_half = tracked_syclMalloc<real_t>(nao3 * block_j, workq);
+    d_Ki = tracked_syclMalloc<real_t>((size_t)nao * nao * block_j, workq);
+    d_Li = tracked_syclMalloc<real_t>((size_t)nvir * nao * block_j, workq);
+    d_V = tracked_syclMalloc<real_t>((size_t)nocc * nvir * nvir * block_j, workq);
+    d_E = tracked_syclMalloc<real_t>(1, workq);
+    workq.memset(d_E, 0, sizeof(real_t));
+
+    const double alpha = 1.0, beta_zero = 0.0;
+
+    // --- Main loop over j-blocks ---
+    for (int j_start = 0; j_start < nocc; j_start += block_j) {
+        int bj = std::min(block_j, nocc - j_start);
+
+        // Step 1: Half-transform H(mu,nu,la,j~) = sum_sigma (mu nu|la sigma) C(sigma,j~)
+        workq.memset(d_half, 0, nao3 * bj * sizeof(real_t));
+        gpu::computeHalfTransformedERI(
+            shell_type_infos, shell_pair_type_infos,
+            hf_.get_primitive_shells().device_ptr(),
+            hf_.get_boys_grid().device_ptr(),
+            hf_.get_cgto_normalization_factors().device_ptr(),
+            d_half, schwarz_unsorted.device_ptr(),
+            hf_.get_schwarz_screening_threshold(),
+            nao, d_C, j_start, bj);
+
+        // Steps 2-3-4 fused per occupied orbital i (minimizes memory).
+        // Step 2: K_i(nu,la,j~) = sum_mu C(mu,i) * H(mu,nu,la,j~)     — rank-1 contraction
+        // Step 3: L_i(a,la,j~) = sum_nu C_vir(nu,a) * K_i(nu,la,j~)   — DGEMM
+        // Step 4: V_i(a,b,j~) = sum_la C_vir(la,b) * L_i(a,la,j~)     — DGEMM per a
+        {
+            const size_t M_nao2bj = (size_t)nao * nao * bj;
+            const size_t M_naobj = (size_t)nao * bj;
+
+            for (int i = 0; i < nocc; i++) {
+                // Step 2: K_i(nu*la*bj) = sum_mu C(mu,i) * H(mu, nu*la*bj)
+                //   Rank-1 contraction: K_i = C_col_i^T * H
+                //   cuBLAS: K_cm(nao^2*bj, 1) = H_cm(nao^2*bj, nao) * C_i_cm^T(nao, 1)
+                oneapi::mkl::blas::column_major::gemm(workq,
+                    oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                    M_nao2bj, 1, nao,
+                    alpha,
+                    d_half, M_nao2bj,
+                    d_C + i, nao,       // column i of C (row-major stride = nao)
+                    beta_zero,
+                    d_Ki, M_nao2bj);
+
+                // Step 3: L_i(a, la*bj) = sum_nu C_vir(nu,a) * K_i(nu, la*bj)
+                //   cuBLAS: L_cm(nao*bj, nvir) = K_cm(nao*bj, nao) * C_vir_cm^T(nao, nvir)
+                oneapi::mkl::blas::column_major::gemm(workq,
+                    oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                    M_naobj, nvir, nao,
+                    alpha,
+                    d_Ki, M_naobj,
+                    d_C + nocc, nao,    // C_vir: columns nocc..nao-1
+                    beta_zero,
+                    d_Li, M_naobj);
+
+                // Step 4: V_i(a, b, j~) = sum_la C_vir(la,b) * L_i(a, la, j~)
+                for (int a = 0; a < nvir; a++) {
+                    oneapi::mkl::blas::column_major::gemm(workq,
+                        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                        bj, nvir, nao,
+                        alpha,
+                        d_Li + (size_t)a * nao * bj, bj,
+                        d_C + nocc, nao,
+                        beta_zero,
+                        d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
+                }
+            }
+        }
+
+        // Step 5: Accumulate MP2 energy
+        // V(i, a, b, j~) at d_V[i*nvir*nvir*bj + a*nvir*bj + b*bj + jj]
+        // (ia|jb) = V[i][a][b][j-j_start]
+        // E_MP2 += (ia|jb) * (2*(ia|jb) - (ib|ja)) / (eps_i + eps_j - eps_a - eps_b)
+        size_t total = (size_t)nocc * nvir * nocc * nvir;
+        size_t local = 256;
+        size_t global = ((total + local - 1) / local) * local;
+
+        workq.submit([&](sycl::handler& h) {
+            h.parallel_for(
+                sycl::nd_range<1>(global, local),
+                [=](sycl::nd_item<1> item) {
+                    mp2_stored_kernel_ovov_direct(
+                        item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
+                });
+        });
+/*
++        mp2_stored_kernel_ovov_direct<<<(nocc*nvir*nocc*nvir + 1023)/1024, dim3(32,32)>>>(
++            d_E, d_V, d_eps, nocc, nvir, j_start, bj);
++        cudaDeviceSynchronize();
+*/
+
+        std::cout << "  [Direct MP2] j_block " << j_start << ".." << j_start+bj-1
+                  << " / " << nocc << " done" << std::endl;
+    }
+
+    // --- Read final energy ---
+    real_t h_E = 0.0;
+    workq.memcpy(&h_E, d_E, sizeof(real_t)).wait();
+    std::cout << "  [Direct MP2] E_MP2 = " << std::setprecision(12) << h_E << std::endl;
+
+    tracked_syclFree(d_half);
+    tracked_syclFree(d_Ki);
+    tracked_syclFree(d_Li);
+    tracked_syclFree(d_V);
+    tracked_syclFree(d_E);
+
+    return h_E;
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////// MP3 energy calculation (naive implementation with on-the-fly integral transformation)
 void mp3_naive_4h2p_kernel(sycl::nd_item<1> item_ct1,
@@ -1937,129 +2978,6 @@ double mp2_from_full_moeri(
 
 
 
-size_t q2s(int mu, int nu, int la, int si, int num_orbitals)
-{
-    return ((size_t)num_orbitals * num_orbitals * num_orbitals) * mu + \
-           (num_orbitals * num_orbitals) * nu + \
-           (num_orbitals) * la + si;
-}
-
-
-size_t ovov2s(int i, int a, int j, int b, int num_occ, int num_vir)
-{
-    return ((size_t)num_occ * num_vir * num_vir) * i + \
-           (num_occ * num_vir) * (a - num_occ) + \
-           (num_vir) * j + (b - num_occ);
-}
-
-
-size_t oovv2s(int i, int j, int a, int b, int num_occ, int num_vir)
-{
-    return ((size_t)num_vir * num_vir * num_occ) * i + \
-           (num_vir * num_vir) * j + \
-           (num_vir) * (a - num_occ) + \
-           (b - num_occ);
-}
-
-
-size_t vvoo2s(int c, int d, int i, int j, int num_occ, int num_vir)
-{
-    return ((size_t)num_occ * num_occ * num_vir) * (c - num_occ) + \
-           (num_occ * num_occ) * (d - num_occ) + \
-           (num_occ) * i + j;
-}
-
-
-size_t oooo2s(int i, int j, int k, int l, int num_occ)
-{
-    return ((size_t)num_occ * num_occ * num_occ) * i + \
-           (num_occ * num_occ) * j + \
-           (num_occ) * k + l;
-}
-
-
-size_t vvvv2s(int a, int b, int c, int d, int num_occ, int num_vir)
-{
-    return ((size_t)num_vir * num_vir * num_vir) * (a - num_occ) + \
-           (num_vir * num_vir) * (b - num_occ) + \
-           (num_vir) * (c - num_occ) + (d - num_occ);
-}
-
-
-
-
-void tensorize_oooo(const sycl::nd_item<1> item_ct1,
-    double* g_int2e, double* g_oooo, const int num_occ, const int num_vir)
-{
-    const long long ijkl = item_ct1.get_global_linear_id();
-    const long long num_oooo = (long long)num_occ * num_occ * num_occ * num_occ;
-    if (ijkl >= num_oooo) {
-        return;
-    }
-
-    const int ij = ijkl / (num_occ * num_occ);
-    const int kl = ijkl % (num_occ * num_occ);
-    const int i = ij / num_occ;
-    const int j = ij % num_occ;
-    const int k = kl / num_occ;
-    const int l = kl % num_occ;
-
-    const int num_orbitals = num_occ + num_vir;
-
-    g_oooo[oooo2s(i, j, k, l, num_occ)] = g_int2e[q2s(i, k, j, l, num_orbitals)];
-}
-
-
-
-void tensorize_vvvv(const sycl::nd_item<1> item_ct1,
-    double* g_int2e, double* g_vvvv, const int num_occ, const int num_vir)
-{
-    const long long abcd = item_ct1.get_global_linear_id();
-    const long long num_vvvv = (long long)num_vir * num_vir * num_vir * num_vir;
-    if (abcd >= num_vvvv) {
-        return;
-    }
-
-    const int ab = abcd / (num_vir * num_vir);
-    const int cd = abcd % (num_vir * num_vir);
-    const int a = ab / num_vir + num_occ;
-    const int b = ab % num_vir + num_occ;
-    const int c = cd / num_vir + num_occ;
-    const int d = cd % num_vir + num_occ;
-
-    const int num_orbitals = num_occ + num_vir;
-
-    g_vvvv[vvvv2s(a, b, c, d, num_occ, num_vir)] = g_int2e[q2s(a, c, b, d, num_orbitals)];
-}
-
-
-
-void tensorize_ovov(const sycl::nd_item<1> item_ct1,
-    double* g_int2e, const double* g_eps, double* g_s_ovov, double* g_t_ovov, 
-    const int num_occ, const int num_vir)
-{
-    const long long iajb = item_ct1.get_global_linear_id();
-    const long long num_unique_elements = (long long)num_occ * num_vir * num_occ * num_vir;
-    if (iajb >= num_unique_elements) {
-        return;
-    }
-
-    const int ia = iajb / (num_occ * num_vir);
-    const int jb = iajb % (num_occ * num_vir);
-    const int i = ia / num_vir;
-    const int a = ia % num_vir + num_occ;
-    const int j = jb / num_vir;
-    const int b = jb % num_vir + num_occ;
-
-    const int num_orbitals = num_occ + num_vir;
-    const double int2e_iajb = g_int2e[q2s(i, a, j, b, num_orbitals)];
-    const double int2e_ibja = g_int2e[q2s(i, b, j, a, num_orbitals)];
-    const double eps_ijab = g_eps[i] + g_eps[j] - g_eps[a] - g_eps[b];
-
-    g_s_ovov[ovov2s(i, a, j, b, num_occ, num_vir)] = int2e_iajb / eps_ijab;
-    g_t_ovov[ovov2s(i, a, j, b, num_occ, num_vir)] = (2 * int2e_iajb - int2e_ibja) / eps_ijab;
-}
-
 
 
 void kalb2klab(const sycl::nd_item<1> item_ct1,
@@ -2185,8 +3103,9 @@ void contract_iajb_tensors(const sycl::nd_item<1> &item, ReductionAcc &sum,  // 
 
 //*
 real_t mp3_from_aoeri_via_full_moeri_dgemm(
-    real_t* d_eri_ao, const real_t* d_coefficient_matrix, 
-    const real_t* d_orbital_energies, const int num_basis, const int num_occ)
+    real_t* d_eri_ao, const real_t* d_coefficient_matrix,
+    const real_t* d_orbital_energies, const int num_basis, const int num_occ,
+    real_t* d_eri_mo_precomputed = nullptr)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
@@ -2204,14 +3123,21 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     printf("#orbitals_occ: %d, #orbitals_vir: %d\n", num_occ, num_vir);
 
     // Full MO ERI transformation
-    double* d_eri_mo = nullptr;
+    double* d_eri_mo;
+    bool free_eri_mo;
     const size_t num_basis_2 = num_basis * num_basis;
-    d_eri_mo = tracked_syclMalloc<double>(num_basis_2 * num_basis_2, q_ct1);
-    if (!d_eri_mo) {
-        THROW_EXCEPTION("syclMalloc failed for d_eri_mo.");
+    if (d_eri_mo_precomputed) {
+        d_eri_mo = d_eri_mo_precomputed;
+        free_eri_mo = false;
+    } else {
+        d_eri_mo = tracked_syclMalloc<double>(num_basis_2 * num_basis_2, q_ct1);
+        if (!d_eri_mo) {
+            THROW_EXCEPTION("syclMalloc failed for d_eri_mo.");
+        }
+        transform_eri_ao2mo_dgemm_full(q_ct1, d_eri_ao, d_eri_mo, d_coefficient_matrix, num_basis);
+        q_ct1.wait_and_throw();
+        free_eri_mo = true;
     }
-    transform_eri_ao2mo_dgemm_full(q_ct1, d_eri_ao, d_eri_mo, d_coefficient_matrix, num_basis);
-    q_ct1.wait_and_throw();
 
     // MP2 energy from full MO ERI
     real_t E_MP2 = mp2_from_full_moeri(d_eri_mo, d_coefficient_matrix, d_orbital_energies, num_basis, num_occ);
@@ -2513,7 +3439,8 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     tracked_syclFree(d_mm3);
     tracked_syclFree(d_mm4);
 
-    tracked_syclFree(d_eri_mo);
+    if (free_eri_mo) tracked_syclFree(d_eri_mo);
+
 
     return E_MP2 + correlationE_3rd;
 }
@@ -2534,38 +3461,77 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
 
 //////////////////////////////////////////////////////////////////////////////////////// MP3 energy calculation
 
-real_t ERI_Stored_RHF::compute_mp3_energy() {
+static real_t compute_mp3_energy_impl(RHF& rhf, real_t* d_eri, real_t* d_eri_mo_precomputed = nullptr) {
+
     PROFILE_FUNCTION();
 
-
-    // MP3 energy calculation 
-    // MP2 energy is also calculated inside this function.
-
-    const int num_occ = rhf_.get_num_electrons() / 2; // number of occupied orbitals for RHF
-    const int num_basis = rhf_.get_num_basis();
-    DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
-    DeviceHostMemory<real_t>& orbital_energies = rhf_.get_orbital_energies();
+    const int num_occ = rhf.get_num_electrons() / 2;
+    const int num_basis = rhf.get_num_basis();
+    DeviceHostMatrix<real_t>& coefficient_matrix = rhf.get_coefficient_matrix();
+    DeviceHostMemory<real_t>& orbital_energies = rhf.get_orbital_energies();
     const real_t* d_C = coefficient_matrix.device_ptr();
     const real_t* d_eps = orbital_energies.device_ptr();
-    //const real_t* d_eri = eri_matrix_.device_ptr();
-    real_t* d_eri = eri_matrix_.device_ptr();
 
-
-    //real_t E_MP3_naive = mp3_naive(d_eri, d_C, d_eps, num_basis, num_occ);
-    //real_t E_MP3 = mp3_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ);
-    real_t E_MP3 = mp3_from_aoeri_via_full_moeri_dgemm(d_eri, d_C, d_eps, num_basis, num_occ);
-
-
-//    if(fabs(E_MP3 - E_MP3_stored) > 1e-8){
-//        std::cerr << "Warning: MP3 energy mismatch between naive and stored MOERI methods." << std::endl;
-//        std::cerr << "  E_MP3_naive  = " << E_MP3 << std::endl;
-//        std::cerr << "  E_MP3_stored = " << E_MP3_stored << std::endl;
-//    }
-
+    real_t E_MP3 = mp3_from_aoeri_via_full_moeri_dgemm(d_eri, d_C, d_eps, num_basis, num_occ, d_eri_mo_precomputed);
 
     std::cout << "MP3 energy: " << E_MP3 << " Hartree" << std::endl;
 
     return E_MP3;
+}
+
+real_t ERI_Stored_RHF::compute_mp3_energy() {
+    return compute_mp3_energy_impl(rhf_, eri_matrix_.device_ptr());
+}
+
+real_t ERI_RI_RHF::compute_mp3_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_mp3_energy_impl(rhf_, nullptr, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
+
+// Forward declarations for half-transform MP3 (defined in half_transform_mp3.cu)
+real_t mp3_half_transform_direct(RHF& rhf, const HF& hf, int block_s);
+real_t mp3_half_transform_hash(
+    RHF& rhf,
+    const unsigned long long* d_coo_keys, const real_t* d_coo_values, size_t num_entries,
+    const unsigned long long* d_hash_keys, const real_t* d_hash_values,
+    const size_t* d_nonzero_indices, size_t num_nonzero,
+    size_t hash_capacity_mask, HashFockMethod method, int block_s);
+
+real_t ERI_Direct_RHF::compute_mp3_energy() {
+    PROFILE_FUNCTION();
+    const int nao = rhf_.get_num_basis();
+
+    // Determine block_s from available GPU memory
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, workq);
+    const size_t nao3 = (size_t)nao * nao * nao;
+    int block_s = std::max(1, (int)(free_mem * 4 / 10 / (nao3 * sizeof(real_t))));
+    block_s = std::min(block_s, nao);
+    if (block_s > 8) block_s = 8;
+
+    return mp3_half_transform_direct(rhf_, hf_, block_s);
+}
+
+real_t ERI_Hash_RHF::compute_mp3_energy() {
+    PROFILE_FUNCTION();
+    const int nao = rhf_.get_num_basis();
+
+   sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+    size_t free_mem = 0, total_mem = 0;
+    syclMemGetInfo(&free_mem, &total_mem, workq);
+    const size_t nao3 = (size_t)nao * nao * nao;
+    int block_s = std::max(1, (int)(free_mem * 4 / 10 / (nao3 * sizeof(real_t))));
+    block_s = std::min(block_s, nao);
+    if (block_s > 8) block_s = 8;
+
+    return mp3_half_transform_hash(rhf_,
+        d_coo_keys_, d_coo_values_, num_entries_,
+        d_hash_keys_, d_hash_values_,
+        d_nonzero_indices_, num_nonzero_,
+        hash_capacity_mask_, hash_fock_method_, block_s);
 }
 
 
@@ -4827,14 +5793,6 @@ real_t compute_ccsd_t_energy(const real_t* __restrict__ d_eri_mo,
 //             Scuseria, Janssen, Schaefer, JCP 89, 7382 (1988)
 // ============================================================
 
-// Device helper: access MO integral (pq|rs) in chemist's notation
-static __inline__ real_t mo_eri(const real_t *__restrict__ eri, int N,
-                                     int p, int q, int r, int s)
-{
-    return eri[((size_t)p*N + q)*N*N + (size_t)r*N + s];
-}
-
-
 // ============================================================
 //  Naive spatial-orbital CCSD (no GPU DGEMM, no pre-built sub-blocks)
 //  Kept for benchmarking against the optimized version.
@@ -4843,7 +5801,8 @@ real_t ccsd_spatial_orbital_naive(const real_t* __restrict__ d_eri_ao,
                             const real_t* __restrict__ d_coefficient_matrix,
                             const real_t* __restrict__ d_orbital_energies,
                             const int num_basis, const int num_occ,
-                            const bool computing_ccsd_t, real_t* ccsd_t_energy)
+                            const bool computing_ccsd_t, real_t* ccsd_t_energy,
+                            real_t* d_eri_mo_precomputed = nullptr)
 {
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     const int N = num_basis;
@@ -4857,16 +5816,24 @@ real_t ccsd_spatial_orbital_naive(const real_t* __restrict__ d_eri_ao,
               << " nocc=" << nocc << " nvir=" << nvir << std::endl;
 
     // AO->MO transform on GPU, download to host
-    real_t* d_eri_mo = tracked_syclMalloc<real_t>(N4 ,q_ct1);
-    {
-        std::string str = "Computing AO -> MO full integral transformation... ";
-        PROFILE_ELAPSED_TIME(str);
-        transform_ao_eri_to_mo_eri_full(d_eri_ao, d_coefficient_matrix, N, d_eri_mo);
-        q_ct1.wait_and_throw();
+    real_t* d_eri_mo;
+    bool free_eri_mo;
+    if (d_eri_mo_precomputed) {
+        d_eri_mo = d_eri_mo_precomputed;
+        free_eri_mo = false;
+    } else {
+        d_eri_mo = tracked_syclMalloc<real_t>(N4 ,q_ct1);
+        {
+            std::string str = "Computing AO -> MO full integral transformation... ";
+            PROFILE_ELAPSED_TIME(str);
+            transform_ao_eri_to_mo_eri_full(d_eri_ao, d_coefficient_matrix, N, d_eri_mo);
+            q_ct1.wait_and_throw();
+        }
+        free_eri_mo = true;
     }
     std::vector<real_t> eri(N4);
     q_ct1.memcpy(eri.data(), d_eri_mo, N4 * sizeof(real_t)).wait();
-    tracked_syclFree(d_eri_mo);
+    if (free_eri_mo) tracked_syclFree(d_eri_mo);
 
     std::vector<real_t> eps(N);
     q_ct1.memcpy(eps.data(), d_orbital_energies, N * sizeof(real_t)).wait();
@@ -5262,7 +6229,8 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
                             const real_t* __restrict__ d_orbital_energies,
                             const int num_basis, const int num_occ,
                             const bool computing_ccsd_t, real_t* ccsd_t_energy,
-                            real_t** d_t1_out, real_t** d_t2_out)
+                            real_t** d_t1_out, real_t** d_t2_out,
+                            real_t* d_eri_mo_precomputed = nullptr)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
@@ -5276,17 +6244,24 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
               << " nvir=" << nvir << std::endl;
 
     // AO->MO transform on GPU (4-stage half-transform, O(N^5))
-    real_t* d_eri_mo = tracked_syclMalloc<real_t>(N4, q_ct1);
-    {
-        std::string str = "Computing AO -> MO 4-stage integral transformation... ";
-        PROFILE_ELAPSED_TIME(str);
+    real_t* d_eri_mo;
+    bool free_eri_mo;
+    if (d_eri_mo_precomputed) {
+        d_eri_mo = d_eri_mo_precomputed;
+        free_eri_mo = false;
+    } else {
+        d_eri_mo = tracked_syclMalloc<real_t>(N4, q_ct1);
+        {
+            std::string str = "Computing AO -> MO 4-stage integral transformation... ";
+            PROFILE_ELAPSED_TIME(str);
 //Ikei
-    real_t* d_coefficient_matrix_shared = tracked_syclMalloc<real_t>(N*N, q_ct1);
-    q_ct1.memcpy(d_coefficient_matrix_shared, d_coefficient_matrix, N*N*sizeof(real_t)).wait();
-    transform_ao_eri_to_mo_eri_4stage(d_eri_ao, d_coefficient_matrix_shared, N, d_eri_mo);
-
-//        transform_ao_eri_to_mo_eri_4stage(d_eri_ao, d_coefficient_matrix, N, d_eri_mo);
-        q_ct1.wait_and_throw();
+            real_t* d_coefficient_matrix_shared = tracked_syclMalloc<real_t>(N*N, q_ct1);
+            q_ct1.memcpy(d_coefficient_matrix_shared, d_coefficient_matrix, N*N*sizeof(real_t)).wait();
+            transform_ao_eri_to_mo_eri_4stage(d_eri_ao, d_coefficient_matrix_shared, N, d_eri_mo);
+//            transform_ao_eri_to_mo_eri_4stage(d_eri_ao, d_coefficient_matrix, N, d_eri_mo);
+            q_ct1.wait_and_throw();
+        }
+        free_eri_mo = true;
     }
 
     std::vector<real_t> eps(N);
@@ -5543,7 +6518,7 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
     }
     q_ct1.wait_and_throw();
     // Now d_eri_mo is no longer needed — free it
-    tracked_syclFree(d_eri_mo);
+    if (free_eri_mo) tracked_syclFree(d_eri_mo);
     d_eri_mo = nullptr;
 
     q_ct1.memcpy(d_v_ovvv_T, v_ovvv_T.data(), vvv * nocc * sizeof(double)).wait();
@@ -6122,7 +7097,6 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         PROFILE_ELAPSED_TIME(str);
 
         const size_t o3 = (size_t)nocc * nocc * nocc;
-        const size_t ov_sz = (size_t)nocc * nvir;
         real_t E_T = 0.0;
 
         // ---- DGEMM 1: F_sum for all f-sums ----
@@ -6267,7 +7241,8 @@ ccsd_from_aoeri_via_full_moeri(const real_t *__restrict__ d_eri_ao,
                                const real_t *__restrict__ d_orbital_energies,
                                const int num_basis, const int num_occ,
                                const bool computing_ccsd_t = false,
-                               real_t *ccsd_t_energy = nullptr) {
+                               real_t *ccsd_t_energy = nullptr,
+                               real_t* d_eri_mo_precomputed=nullptr) {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
@@ -6285,25 +7260,28 @@ ccsd_from_aoeri_via_full_moeri(const real_t *__restrict__ d_eri_ao,
 
     // ------------------------------------------------------------
     // 1) allocate full MO ERI on device: d_eri_mo (N x N) for RHF (closed-shell)
-    // ------------------------------------------------------------
-    double* d_eri_mo = nullptr;
-    size_t elements_mo = (size_t)num_basis * num_basis * num_basis * num_basis;
-    size_t bytes_mo = (size_t)num_basis * num_basis * num_basis * num_basis * sizeof(double);
-    d_eri_mo = tracked_syclMalloc<double>(elements_mo, q_ct1);
-    if(!d_eri_mo){
-        THROW_EXCEPTION("tracked_syclMalloc failed for d_eri_mo.");
-    }
-
-
-    // ------------------------------------------------------------
     // 2) AO -> MO full transformation (writes into d_eri_mo) for RHF (closed-shell)
     // ------------------------------------------------------------
-    {
-        std::string str = "Computing AO -> MO full integral transformation... ";
-        PROFILE_ELAPSED_TIME(str);
+    double* d_eri_mo;
+    bool free_eri_mo;
+    size_t bytes_mo = (size_t)num_basis * num_basis * num_basis * num_basis * sizeof(double);
+    size_t elements_mo = (size_t)num_basis * num_basis * num_basis * num_basis;
+    if (d_eri_mo_precomputed) {
+        d_eri_mo = d_eri_mo_precomputed;
+        free_eri_mo = false;
+    } else {
+        d_eri_mo = tracked_syclMalloc<double>(elements_mo, q_ct1);
+        if(!d_eri_mo){
+            THROW_EXCEPTION("tracked_syclMalloc failed for d_eri_mo.");
+        }
+        {
+            std::string str = "Computing AO -> MO full integral transformation... ";
+            PROFILE_ELAPSED_TIME(str);
 
-        transform_ao_eri_to_mo_eri_full(d_eri_ao, d_coefficient_matrix, num_basis, d_eri_mo);
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+            transform_ao_eri_to_mo_eri_full(d_eri_ao, d_coefficient_matrix, num_basis, d_eri_mo);
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
+        free_eri_mo = true;
     }
 
 
@@ -6559,7 +7537,7 @@ ccsd_from_aoeri_via_full_moeri(const real_t *__restrict__ d_eri_ao,
 
 
     deallocate_ccsd_amplitudes(t_ia_new, t_ia_old, t_ijab_new, t_ijab_old);
-    tracked_syclFree(d_eri_mo);
+    if (free_eri_mo) tracked_syclFree(d_eri_mo);
 
     return E_CCSD_new;
 }
@@ -6570,55 +7548,73 @@ ccsd_from_aoeri_via_full_moeri(const real_t *__restrict__ d_eri_ao,
 //                 1 = spatial-orbital naive (pure CPU)
 //                 2 = spin-orbital (legacy)
 
-real_t ERI_Stored_RHF::compute_ccsd_energy() {
+static real_t compute_ccsd_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd_algorithm, real_t* d_eri_mo_precomputed = nullptr) {
     PROFILE_FUNCTION();
 
-    const int num_occ = rhf_.get_num_electrons() / 2;
-    const int num_basis = rhf_.get_num_basis();
-    DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
-    DeviceHostMemory<real_t>& orbital_energies = rhf_.get_orbital_energies();
-    const real_t* d_C = coefficient_matrix.device_ptr();
-    const real_t* d_eps = orbital_energies.device_ptr();
-    const real_t* d_eri = eri_matrix_.device_ptr();
+    const int num_occ = rhf.get_num_electrons() / 2;
+    const int num_basis = rhf.get_num_basis();
+    const real_t* d_C = rhf.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf.get_orbital_energies().device_ptr();
 
     real_t E_CCSD;
-    if (ccsd_algorithm_ == 2) {
-        E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr);
-    } else if (ccsd_algorithm_ == 1) {
-        E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr);
+    if (ccsd_algorithm == 2) {
+        E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, d_eri_mo_precomputed);
+    } else if (ccsd_algorithm == 1) {
+        E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, d_eri_mo_precomputed);
     } else {
-        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, nullptr, nullptr);
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, nullptr, nullptr, d_eri_mo_precomputed);
     }
 
     std::cout << "CCSD energy: " << E_CCSD << " Hartree" << std::endl;
-
     return E_CCSD;
+}
+
+real_t ERI_Stored_RHF::compute_ccsd_energy() {
+    return compute_ccsd_energy_impl(rhf_, eri_matrix_.device_ptr(), ccsd_algorithm_);
+}
+
+real_t ERI_RI_RHF::compute_ccsd_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
+
+real_t ERI_Direct_RHF::compute_ccsd_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
+
+real_t ERI_Hash_RHF::compute_ccsd_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
 }
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////// CCSD(T) implementation
 
-real_t ERI_Stored_RHF::compute_ccsd_t_energy() {
+static real_t compute_ccsd_t_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd_algorithm, real_t* d_eri_mo_precomputed = nullptr) {
     PROFILE_FUNCTION();
 
     // CCSD energy calculation 
 
-    const int num_occ = rhf_.get_num_electrons() / 2;
-    const int num_basis = rhf_.get_num_basis();
-    DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
-    DeviceHostMemory<real_t>& orbital_energies = rhf_.get_orbital_energies();
-    const real_t* d_C = coefficient_matrix.device_ptr();
-    const real_t* d_eps = orbital_energies.device_ptr();
-    const real_t* d_eri = eri_matrix_.device_ptr();
+    const int num_occ = rhf.get_num_electrons() / 2;
+    const int num_basis = rhf.get_num_basis();
+    const real_t* d_C = rhf.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf.get_orbital_energies().device_ptr();
     
     real_t ccsd_t_energy = 0.0;
     real_t E_CCSD;
-    if (ccsd_algorithm_ == 2) {
-        E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy);
-    } else if (ccsd_algorithm_ == 1) {
-        E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy);
+    if (ccsd_algorithm == 2) {
+        E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, d_eri_mo_precomputed);
+    } else if (ccsd_algorithm == 1) {
+        E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, d_eri_mo_precomputed);
     } else {
-        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, nullptr, nullptr);
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, nullptr, nullptr, d_eri_mo_precomputed);
     }
 
     std::cout << "CCSD correction energy: " << E_CCSD << " Hartree" << std::endl;
@@ -6628,5 +7624,29 @@ real_t ERI_Stored_RHF::compute_ccsd_t_energy() {
     return E_CCSD+ccsd_t_energy;
 }
 
+real_t ERI_Stored_RHF::compute_ccsd_t_energy() {
+    return compute_ccsd_t_energy_impl(rhf_, eri_matrix_.device_ptr(), ccsd_algorithm_);
+}
+
+real_t ERI_RI_RHF::compute_ccsd_t_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_t_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
+
+real_t ERI_Direct_RHF::compute_ccsd_t_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_t_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
+
+real_t ERI_Hash_RHF::compute_ccsd_t_energy() {
+    real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+    real_t result = compute_ccsd_t_energy_impl(rhf_, nullptr, 0, d_mo_eri);
+    tracked_syclFree(d_mo_eri);
+    return result;
+}
 
  } // namespace gansu

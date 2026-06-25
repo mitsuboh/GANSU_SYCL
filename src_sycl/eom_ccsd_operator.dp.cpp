@@ -56,7 +56,7 @@
 
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
+//#include <dpct/dpct.hpp>
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -1523,12 +1523,6 @@ void EOMCCSDOperator::build_dressed_intermediates() {
  *
  * where θ_r2[i,j,a,b] = 2*r2[i,j,a,b] - r2[i,j,b,a]
  */
-/*
-DPCT1110:136: The total declared local variable size in device function
-eom_ccsd_sigma1_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 void eom_ccsd_sigma1_kernel(sycl::nd_item<1> item, 
     const real_t *__restrict__ d_Foo, const real_t *__restrict__ d_Fvv,
     const real_t *__restrict__ d_Fov, const real_t *__restrict__ d_eri_ovov,

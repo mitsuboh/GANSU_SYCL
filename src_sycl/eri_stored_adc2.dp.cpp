@@ -254,6 +254,7 @@ static void compute_adc2_impl(RHF& rhf, const real_t* d_eri_ao, int n_states, re
     const int singles_dim = num_occ * num_vir;
     std::string solver_mode = rhf.get_adc2_solver();
 
+
     DeviceHostMatrix<real_t>& coefficient_matrix = rhf.get_coefficient_matrix();
     const real_t* d_C = coefficient_matrix.device_ptr();
 
@@ -372,7 +373,7 @@ void ERI_Stored_RHF::compute_adc2(int n_states) {
 }
 
 void ERI_RI_RHF::compute_adc2(int n_states) {
-    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+//    sycl::queue& workq = gpu::GPUHandle::syclqueue();
     real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
     compute_adc2_impl(rhf_, nullptr, n_states, d_mo_eri);
     tracked_syclFree(d_mo_eri);
@@ -459,12 +460,12 @@ static void build_adc2_blocks(
                 }
             }
         } else {
-            require_fp64(workq);
+            gpu::require_fp64(workq);
 
             int blocks = (block_total + scatter_threads - 1) / scatter_threads;
 
             workq.parallel_for(
-                    sycl::nd_range<1>(blocks * threads, scatter_threads),
+                    sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                     [=](sycl::nd_item<1> item) {
                         scatter_s_block_kernel(item, d_tmp_block, d_dst, n_p, n_q, n_r,
                                                n_s, s_blk, bs);
@@ -746,7 +747,7 @@ void ERI_Hash_RHF::compute_adc2(int n_states) try {
                 if (hash_fock_method_ == HashFockMethod::Compact) {
                     const int blocks = ((int)num_entries_ + threads - 1) / threads;
                     {
-                        require_fp64(workq);
+                        gpu::require_fp64(workq);
 
                         workq.submit(
                             [&](sycl::handler &cgh) {
@@ -768,7 +769,7 @@ void ERI_Hash_RHF::compute_adc2(int n_states) try {
                 } else if (hash_fock_method_ == HashFockMethod::Indexed) {
                     const int blocks = ((int)num_nonzero_ + threads - 1) / threads;
                     {
-                        require_fp64(workq);
+                        gpu::require_fp64(workq);
 
                         workq.submit(
                             [&](sycl::handler &cgh) {
@@ -796,7 +797,7 @@ void ERI_Hash_RHF::compute_adc2(int n_states) try {
                     const size_t capacity = hash_capacity_mask_ + 1;
                     const int blocks = ((int)capacity + threads - 1) / threads;
                     {
-                        require_fp64(workq);
+                        gpu::require_fp64(workq);
 
                         workq.submit(
                             [&](sycl::handler &cgh) {

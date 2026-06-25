@@ -111,8 +111,8 @@ pressure. Consult with your hardware vendor to find the total register size
 available and adjust the code, or use smaller sub-group size to avoid high
 register pressure.
 */
-
-void Rys_compute_gradients_two_electron(sycl::nd_item<1> item, 
+SYCL_EXTERNAL
+void Rys_compute_gradients_two_electron(const sycl::nd_item<1>& item, 
     double* g_gradients,
     const real_t* g_density_matrix,
     const PrimitiveShell* g_shell,
@@ -358,15 +358,8 @@ void Rys_compute_gradients_two_electron(sycl::nd_item<1> item,
 //  2-PDM version: adds 4-index Gamma correction to density_w
 //  Used for MP2 gradient non-separable 2-PDM contribution
 // ============================================================
-/*
-DPCT1110:11: The total declared local variable size in device function
-Rys_compute_gradients_two_electron_2pdm exceeds 128 bytes and may cause high
-register pressure. Consult with your hardware vendor to find the total register
-size available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
-
-void Rys_compute_gradients_two_electron_2pdm(sycl::nd_item<1> item, 
+SYCL_EXTERNAL
+void Rys_compute_gradients_two_electron_2pdm(const sycl::nd_item<1>& item,
     double* g_gradients,
     const real_t* g_density_matrix,
     const PrimitiveShell* g_shell,
@@ -485,7 +478,7 @@ void Rys_compute_gradients_two_electron_2pdm(sycl::nd_item<1> item,
                     double density_w = 0.5*D_ab*D_cd - 0.125*(D_ac*D_bd + D_ad*D_bc)
                                      + g_gamma_4idx[((a_idx*N4 + b_idx)*N4 + c_idx)*N4 + d_idx];
 
-                    if (sycl::fabs(density_w) < 1.0e-18) continue;
+                    if (fabs(density_w) < 1.0e-18) continue;
 
                     double w = (double)sym_f * CoefBase
                         * g_cgto_normalization_factors[a_idx]
@@ -593,13 +586,6 @@ void Rys_compute_gradients_two_electron_2pdm(sycl::nd_item<1> item,
 // ============================================================
 //  UHF version
 // ============================================================
-/*
-DPCT1110:12: The total declared local variable size in device function
-Rys_compute_gradients_two_electron_uhf exceeds 128 bytes and may cause high
-register pressure. Consult with your hardware vendor to find the total register
-size available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
 
 void Rys_compute_gradients_two_electron_uhf(sycl::nd_item<1> item,
     double* g_gradients,

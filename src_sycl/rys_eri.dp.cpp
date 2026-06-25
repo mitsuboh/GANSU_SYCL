@@ -166,7 +166,7 @@ exceeds 128 bytes and may cause high register pressure. Consult with your
 hardware vendor to find the total register size available and adjust the code,
 or use smaller sub-group size to avoid high register pressure.
 */
-
+SYCL_EXTERNAL
 void RysERI(sycl::nd_item<1> item_ct1, 
     double* g_int2e,
     const PrimitiveShell* g_shell,
@@ -460,8 +460,8 @@ RysERI_Hash exceeds 128 bytes and may cause high register pressure. Consult with
 your hardware vendor to find the total register size available and adjust the
 code, or use smaller sub-group size to avoid high register pressure.
 */
-
-void RysERI_Hash(
+SYCL_EXTERNAL
+void RysERI_Hash(sycl::nd_item<1> item,
     unsigned long long* hash_keys,
     double* hash_values,
     size_t hash_capacity_mask,
@@ -478,9 +478,7 @@ void RysERI_Hash(
 //    dpct::accessor<int, dpct::constant, 3> loop_to_ang,
     size_t capacity_mask_unused)
 {
-    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const size_t id = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                      item_ct1.get_local_id(2);
+    const size_t id = item.get_global_linear_id();
     if (id >= num_threads) return;
 
     int ket_size;

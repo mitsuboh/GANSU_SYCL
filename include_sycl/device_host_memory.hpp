@@ -22,7 +22,11 @@
 
 #pragma once
 
-#include <sycl/sycl.hpp>
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
+ #include <sycl/sycl.hpp>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <cstring>
@@ -34,7 +38,39 @@
 #include "gpu_manager.hpp"
 #include "utils.hpp" // THROW_EXCEPTION
 
+// Forward declaration for gpu_available() — avoids circular include with gpu_manager.hpp
+namespace gansu::gpu { bool gpu_available(); }
+
 namespace gansu{
+
+
+/**
+ * @brief Global (type-independent) GPU memory tracker.
+ *
+ * CudaMemoryManager<T> tracks memory per type T, so allocations of different types
+ * (e.g., unsigned long long vs double) are counted separately. This global tracker
+ * aggregates all allocations regardless of type to report correct total/peak memory.
+ */
+struct GlobalGpuMemoryTracker {
+    inline static size_t current_bytes_ = 0;
+    inline static size_t total_bytes_ = 0;
+    inline static size_t peak_bytes_ = 0;
+    inline static std::mutex mutex_;
+
+    static void track_allocation(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_bytes_ += bytes;
+        total_bytes_ += bytes;
+        if (current_bytes_ > peak_bytes_) peak_bytes_ = current_bytes_;
+    }
+    static void track_deallocation(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_bytes_ >= bytes) current_bytes_ -= bytes;
+    }
+    static size_t get_current() { std::lock_guard<std::mutex> lock(mutex_); return current_bytes_; }
+    static size_t get_peak() { std::lock_guard<std::mutex> lock(mutex_); return peak_bytes_; }
+    static size_t get_total() { std::lock_guard<std::mutex> lock(mutex_); return total_bytes_; }
+};
 
 
 /**
@@ -64,6 +100,17 @@ protected:
 
 public:
     /**
+     * @brief Gets the owning SYCL queue.
+     */
+    sycl::queue& queue() {
+        return *owning_queue_;
+    }
+
+    const sycl::queue& queue() const {
+        return *owning_queue_;
+    }
+
+    /**
      * @brief Constructs a SyclMemoryManager with the given size.
      *
      * This constructor initializes the memory manager without allocating memory.
@@ -81,14 +128,23 @@ public:
      */
     virtual ~SyclMemoryManager() {
         try {
-            if (device_ptr_ ) {
-                sycl::free(device_ptr_, *owning_queue_);
-                // Update memory statistics
-                track_deallocation(device_bytes_);
+            if (gpu::gpu_available()) {
+                if (device_ptr_) {
+                    sycl::free(device_ptr_, *owning_queue_);
+                    track_deallocation(device_bytes_);
+                }
+                if (host_ptr_) {
+                    sycl::free(host_ptr_, *owning_queue_);
+                }
+            } else {
+                // CPU mode: device_ptr_ == host_ptr_, free once
+                if (host_ptr_) {
+                    std::free(host_ptr_);
+                }
+                // Don't free device_ptr_ separately (same pointer)
             }
-            if (host_ptr_ ) {
-                sycl::free(host_ptr_, *owning_queue_);
-            }
+            device_ptr_ = nullptr;
+            host_ptr_ = nullptr;
         } catch (sycl::exception& e) {
             std::cerr << "SYCL free failed: " << e.what() << std::endl;
         }
@@ -151,12 +207,11 @@ public:
      * Prints current, total, and peak device memory usage.
      */
     static void report_memory_statistics() {
-        std::lock_guard<std::mutex> lock(memory_stats_mutex_);
         std::cout << std::endl;
         std::cout << "[Device Memory Statistics]" << std::endl;
-        std::cout << "Current allocated: " << format_bytes(current_allocated_bytes_) << std::endl;
-        std::cout << "Total allocated: " << format_bytes(total_allocated_bytes_) << std::endl;
-        std::cout << "Peak usage: " << format_bytes(peak_allocated_bytes_) << std::endl;
+        std::cout << "Current allocated: " << format_bytes(GlobalGpuMemoryTracker::get_current()) << std::endl;
+        std::cout << "Total allocated: " << format_bytes(GlobalGpuMemoryTracker::get_total()) << std::endl;
+        std::cout << "Peak usage: " << format_bytes(GlobalGpuMemoryTracker::get_peak()) << std::endl;
     }
 
     /**
@@ -194,8 +249,7 @@ public:
      * @return Peak allocated bytes.
      */
     static size_t get_peak_allocated_bytes() {
-        std::lock_guard<std::mutex> lock(memory_stats_mutex_);
-        return peak_allocated_bytes_;
+        return GlobalGpuMemoryTracker::get_peak();
     }
 
     /**
@@ -209,6 +263,7 @@ public:
         if (current_allocated_bytes_ > peak_allocated_bytes_) {
             peak_allocated_bytes_ = current_allocated_bytes_;
         }
+        GlobalGpuMemoryTracker::track_allocation(bytes);
     }
 
     /**
@@ -220,6 +275,7 @@ public:
         if (current_allocated_bytes_ >= bytes) {
             current_allocated_bytes_ -= bytes;
         }
+        GlobalGpuMemoryTracker::track_deallocation(bytes);
     }
 
     /**
@@ -262,6 +318,20 @@ public:
     }
 
     void allocate() override {
+    if (!gpu::gpu_available()) {
+        // CPU mode: single allocation, device_ptr == host_ptr
+        this->host_bytes_ = this->size_ * sizeof(T);
+        this->device_bytes_ = this->host_bytes_;
+        this->host_ptr_ = static_cast<T*>(std::calloc(this->size_, sizeof(T)));
+        if (!this->host_ptr_) {
+            THROW_EXCEPTION("Failed to allocate host memory (CPU mode)");
+        }
+        this->device_ptr_ = this->host_ptr_; // Same pointer
+        this->track_allocation(this->device_bytes_);
+        return;
+    }
+
+        // GPU mode: separate host and device allocations
     sycl::queue& workq = gpu::GPUHandle::syclqueue();
     this->owning_queue_ = &workq;
 
@@ -327,6 +397,7 @@ public:
     }
 
     void toDevice() override {
+        if (!gpu::gpu_available()) return; // CPU mode: no-op (same pointer)
         if (!this->owning_queue_) {
             THROW_EXCEPTION("toDevice() called before allocate(): owning_queue_ is null");
         }
@@ -350,6 +421,7 @@ public:
     }
 
     void toHost() override {
+        if (!gpu::gpu_available()) return; // CPU mode: no-op (same pointer)
         if (!this->owning_queue_) {
            THROW_EXCEPTION("toHost() called before allocate(): owning_queue_ is null");
         }
@@ -496,7 +568,8 @@ public:
             std::fill(h_ptr, h_ptr + rows_ * cols_, T(0));
         }
         if (d_ptr) {
-            sycl::queue& q = gpu::GPUHandle::syclqueue();
+            sycl::queue& q = memory_manager_.queue();
+//            sycl::queue& q = gpu::GPUHandle::syclqueue();
             q.memset(d_ptr, 0, sizeof(T) * rows_ * cols_).wait();
         }
     }
@@ -844,14 +917,14 @@ inline auto tracked_syclMalloc(size_t n, sycl::queue& q) {
         SyclMemoryManager<void>::track_allocation(size);
 
     } catch (const std::exception& exc) {
-        size_t current_mem = SyclMemoryManager<void>::get_current_allocated_bytes();
-
-        std::cerr << "tracked_syclMalloc failed: " << exc.what() << "\n"
-                  << "  Attempted to allocate: " << SyclMemoryManager<T>::format_bytes(size) << "\n"
-                  << "  Current allocated:     " << SyclMemoryManager<T>::format_bytes(current_mem) << "\n"
-                  << "  Total would be:        " << SyclMemoryManager<T>::format_bytes(current_mem + size) << "\n";
-
-        return static_cast< std::conditional_t<std::is_same_v<T, void>, void*, T*> >(nullptr);
+        // Print detailed error message and throw exception to prevent use of null pointer
+        size_t current_mem = GlobalGpuMemoryTracker::get_current();
+        std::ostringstream oss;
+        oss << "tracked_syclMalloc failed: " << exc.what() << "\n"
+            << "  Attempted to allocate: " << SyclMemoryManager<T>::format_bytes(size) << "\n"
+            << "  Current allocated (global): " << SyclMemoryManager<T>::format_bytes(current_mem) << "\n"
+            << "  Total would be:             " << SyclMemoryManager<T>::format_bytes(current_mem + size);
+        throw std::runtime_error(oss.str());
     }
 
     if constexpr (std::is_same_v<T, void>)
@@ -898,12 +971,29 @@ inline void tracked_syclFree(T* ptr) {
 
         // Update statistics if free was successful and size was tracked
         if (size > 0) {
-            SyclMemoryManager<void>::track_deallocation(size);
+            GlobalGpuMemoryTracker::track_deallocation(size);
         }
 
     } catch (sycl::exception const& exc) {
         std::cerr << "tracked_syclFree failed: " << exc.what() << "\n";
     }
+}
+
+inline void syclMemGetInfo(size_t* free_mem, size_t* total_mem, sycl::queue& workq)
+{
+    if (!free_mem || !total_mem) {
+        throw std::runtime_error("syclMemGetInfo: null pointer");
+    }
+
+    *total_mem = workq.get_device() .get_info<sycl::info::device::global_mem_size>();
+    size_t used_mem = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
+        for (const auto& [ptr, info] : g_allocated_memory_map) {
+            used_mem += info.first;  // size
+        }
+    }
+    *free_mem = (*total_mem > used_mem) ? (*total_mem - used_mem) : 0;
 }
 
 

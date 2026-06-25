@@ -53,6 +53,7 @@ void transform_ao_eri_to_mo_eri_full(
 
 static void compute_cis_impl(RHF& rhf, const real_t* d_eri_ao, int n_states, real_t* d_eri_mo_precomputed = nullptr) {
     PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
     const int num_basis = rhf.get_num_basis();
     const int num_occ = rhf.get_num_electrons() / 2;
@@ -156,6 +157,7 @@ void ERI_Stored_RHF::compute_cis(int n_states) {
 
 void ERI_RI_RHF::compute_cis(int n_states) {
     PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
     const int nao = rhf_.get_num_basis();
     const int nocc = rhf_.get_num_electrons() / 2;
@@ -277,12 +279,22 @@ void ERI_RI_RHF::compute_cis(int n_states) {
         // So B_mo_rm(p,q) = B_mo_cm(q,p) = (C^T B_tmp)_pq. ✓
         // cublasDgemmStridedBatched(handle, N, T, nao, nao, nao, alpha,
         //   B_tmp, nao, nao*nao, C, nao, 0, beta, B_mo, nao, nao*nao, naux)
+/*
         cublasDgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_T,
             nao, nao, nao, &alpha,
             d_B_tmp, nao, (long long)nao * nao,
             d_C, nao, 0,
             &beta,
             d_B_mo, nao, (long long)nao * nao,
+            naux);
+*/
+        oneapi::mkl::blas::column_major::gemm_batch(workq,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+            nao, nao, nao, alpha,
+            d_B_tmp, nao, (std::int64_t)(nao * nao),
+            d_C, nao, 0,
+            beta,
+            d_B_mo, nao, (std::int64_t)(nao * nao),
             naux);
     }
     tracked_syclFree(d_B_tmp);
@@ -435,11 +447,11 @@ static void build_ovov_oovv_direct(
             d_Ki, d_Li, nao, bs, p_start, n_p, q_start, n_q, r_start, n_r);
         const size_t block_total = (size_t)n_p * n_q * n_r * bs;
         {
-            require_fp64(workq);
+            gpu::require_fp64(workq);
             int blocks = (block_total + scatter_threads - 1) / scatter_threads;
 
             workq.parallel_for(
-                    sycl::nd_range<1>(blocks * threads, scatter_threads),
+                    sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                     [=](sycl::nd_item<1> item) {
                     scatter_s_block_kernel(item, d_tmp_block, d_dst, n_p, n_q, n_r,
                                            n_s, s_blk, bs);
@@ -525,6 +537,7 @@ static void run_cis_with_subblocks(
 
 void ERI_Direct_RHF::compute_cis(int n_states) {
     PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
     const int nao = rhf_.get_num_basis();
     const int nocc = rhf_.get_num_electrons() / 2;
@@ -611,6 +624,7 @@ static void build_ovov_oovv_hash(
     size_t hash_capacity_mask, HashFockMethod method,
     real_t* d_ovov, real_t* d_oovv, int block_s)
 {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
     const int nao = rhf.get_num_basis();
     const int nocc = rhf.get_num_electrons() / 2;
     const int nvir = nao - nocc;
@@ -638,11 +652,11 @@ static void build_ovov_oovv_hash(
             d_Ki, d_Li, nao, bs, p_start, n_p, q_start, n_q, r_start, n_r);
         const size_t block_total = (size_t)n_p * n_q * n_r * bs;
         {
-            require_fp64(workq);
+            gpu::require_fp64(workq);
             int blocks = (block_total + scatter_threads - 1) / scatter_threads;
 
             workq.parallel_for(
-                sycl::nd_range<1>(blocks * threads, scatter_threads),
+                sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                 [=](sycl::nd_item<1> item) {
                     scatter_s_block_kernel(item, d_tmp_block, d_dst, n_p, n_q, n_r,
                                            n_s, s_blk, bs);
@@ -660,13 +674,13 @@ static void build_ovov_oovv_hash(
             if (method == HashFockMethod::Compact) {
                 const int blocks = ((int)num_entries + threads - 1) / threads;
                 {
-                    require_fp64(workq);
+                    gpu::require_fp64(workq);
 
                     workq.submit([&](sycl::handler &cgh) {
                         auto nocc_s_blk_ct6 = nocc + s_blk;
 
                         cgh.parallel_for(
-                            sycl::nd_range<1>(blocks * threads, scatter_threads),
+                            sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                             [=](sycl::nd_item<1> item) {
                                 hash_half_transform_compact_kernel(item, 
                                     d_coo_keys, d_coo_values, num_entries, d_C,
@@ -677,13 +691,13 @@ static void build_ovov_oovv_hash(
             } else if (method == HashFockMethod::Indexed) {
                 const int blocks = ((int)num_nonzero + threads - 1) / threads;
                 {
-                    require_fp64(workq);
+                    gpu::require_fp64(workq);
 
                     workq.submit([&](sycl::handler &cgh) {
                         auto nocc_s_blk_ct7 = nocc + s_blk;
 
                         cgh.parallel_for(
-                            sycl::nd_range<1>(blocks * threads, scatter_threads),
+                            sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                             [=](sycl::nd_item<1> item) {
                                 hash_half_transform_indexed_kernel(item,
                                     d_hash_keys, d_hash_values,
@@ -696,13 +710,13 @@ static void build_ovov_oovv_hash(
                 const size_t capacity = hash_capacity_mask + 1;
                 const int blocks = ((int)capacity + threads - 1) / threads;
                 {
-                    require_fp64(workq);
+                    gpu::require_fp64(workq);
 
                     workq.submit([&](sycl::handler &cgh) {
                         auto nocc_s_blk_ct6 = nocc + s_blk;
 
                         cgh.parallel_for(
-                            sycl::nd_range<1>(blocks * threads, scatter_threads),
+                            sycl::nd_range<1>(blocks * scatter_threads, scatter_threads),
                             [=](sycl::nd_item<1> item) {
                                 hash_half_transform_fullscan_kernel(item,
                                     d_hash_keys, d_hash_values, capacity, d_C,
@@ -745,6 +759,8 @@ void ERI_Hash_RHF::compute_cis(int n_states) {
         tracked_syclFree(d_mo_eri);
         return;
     }
+
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
     std::string spin_label = is_triplet ? "triplet" : "singlet";
     std::cout << "\n---- CIS (half-transform, Hash) " << spin_label << " ----"

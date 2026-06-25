@@ -49,6 +49,7 @@ ParameterManager::ParameterManager(bool set_default_values) {
         {"charge", "0"},                            // int
         {"beta_to_alpha", "0"},                     // int
         {"eri_method", "stored"},                   // string
+        {"hash_fock_method", "compact"},              // string: compact, indexed, fullscan
         {"post_hf_method", "none"},                  // string
         {"auxiliary_gbsfilename", ""},              // string
         {"maxiter", "100"},                         // int
@@ -59,6 +60,7 @@ ParameterManager::ParameterManager(bool set_default_values) {
         {"damping_factor", "0.9"},                  // real_t (0<=damping_factor<=1)
         {"diis_size", "8"},                         // int
         {"diis_include_transform", "0"},            // int(bool)
+        {"soscf_start_threshold", "1e-4"},          // real_t: energy diff threshold to switch DIIS→SOSCF
         {"rohf_parameter_name", "roothaan"},        // string
         {"run_type", "energy"},                      // string (energy, gradient, optimize)
         {"optimizer", "bfgs"},                       // string (bfgs)
@@ -67,7 +69,12 @@ ParameterManager::ParameterManager(bool set_default_values) {
         {"mayer", "0"},                             // int (bool)
         {"wiberg", "0"},                            // int (bool)
         {"export_molden", "0"},                     // int (bool)
-        {"int1e_method", "hybrid"}                  // string
+        {"int1e_method", "hybrid"},                 // string
+        {"n_excited_states", "5"},                   // int
+        {"adc2_solver", "auto"},                     // string (auto, schur_static, schur_omega, full)
+        {"eom_mp2_solver", "auto"},                  // string (auto, schur_static, schur_omega, full)
+        {"eom_cc2_solver", "auto"},                    // string (auto, schur_static, schur_omega, full)
+        {"spin_type", "singlet"}                        // string (singlet, triplet)
     };
 
 

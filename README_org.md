@@ -3,72 +3,128 @@
 ## Overview
 GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum chemistry software designed for high-performance computations on modern computing architectures. This software aims to accelerate quantum chemistry simulations using advanced computational techniques such as GPU parallelization and efficient algorithms.
 
+GANSU also supports a **CPU-only mode** for systems without NVIDIA GPUs, providing the same functionality using Eigen and OpenMP parallelization.
+
+GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
+
 ## Features
 * Hartree-Fock Methods: Includes RHF, UHF, and ROHF implementations.
 * Parallel computing: Accelerates almost all operations on the GPU, achieving true speedup through custom implementations from scratch.
+* CPU backend: Full CPU-only execution via `--cpu` flag (Eigen + OpenMP), supporting all HF methods, post-HF, gradient, Hessian, and geometry optimization.
+* Python API: Call GANSU from Python via `import gansu` with automatic basis set resolution.
+* C API: Stable ABI for external bindings (`libgansu.so`).
 * Flexible Input Options: Supports standard file formats such as XYZ and Gaussian basis set files.
 * The numerical calculations in this software are performed using 64-bit double precision floating-point arithmetic.
-* etc.
 
 
 ### Supported computations
 * Hartree-Fock methods
-    * Restricted Hartree-Fock (RHF) 
+    * Restricted Hartree-Fock (RHF)
     * Unrestricted Hartree-Fock (UHF)
     * Restricted Open-Shell Hartree-Fock (ROHF)
-    * RI approximation (Density Fitting) (RHF, UHF, ROHF)
-    * Direct SCF (RHF) 
+    * ERI storage methods
+      * Stored (full nao⁴ tensor)
+      * Hash (sparse COO/hash table with Compact, Indexed, and Fullscan Fock construction, full post-HF support)
+      * RI approximation (Density Fitting) (RHF, UHF, ROHF)
+      * Semi-Direct-RI (RHF, UHF) — recomputes B matrix each iteration, J/K via BLAS
+      * Direct-RI (RHF) — on-the-fly contraction without storing B matrix
+      * Hash-RI (RHF) — 3-center ERIs in sparse COO, B matrix built on-demand from COO
+      * Direct SCF (RHF)
 * Post-Hartree-Fock methods
-    * Møller-Plesset Perturbation Theory (RMP2, RMP3, RI-RMP2)
-  * Coupled Cluster (RCCSD, RCCSD(T))
+    * Møller-Plesset Perturbation Theory (RMP2, RMP3, RMP4, UMP2, UMP3)
+    * Coupled Cluster (RCC2, RCCSD, RCCSD(T))
+    * CCSD Lambda equations and 1-RDM (non-relaxed correlation density for DMET)
+    * Full Configuration Interaction (RFCI)
+    * RI support for all post-HF methods (AO ERI reconstructed from B matrix, nao⁴ intermediate skipped via direct MO ERI construction)
+    * Semi-Direct RI and Direct-RI MP2 (B matrix built on-the-fly, no persistent naux×nao² storage)
+    * RI CIS with B-matrix based sigma vector (no nmo⁴ MO ERI, O(naux×nmo²) memory)
+* Excited state methods
+    * Configuration Interaction Singles (CIS)
+    * Algebraic Diagrammatic Construction (ADC(2), ADC(2)-x)
+    * Equation-of-Motion MP2 (EOM-MP2)
+    * Equation-of-Motion CC2 (EOM-CC2)
+    * Equation-of-Motion CCSD (EOM-CCSD)
+    * Singlet and triplet excited states (CIS, ADC(2), ADC(2)-x)
+    * Oscillator strengths for all singlet excited state methods
+    * RI support for all excited state methods
 * Initial Guess
-    * Core Hamiltonian (RHF, UHF, ROHF) 
+    * Core Hamiltonian (RHF, UHF, ROHF)
     * Generalized Wolfsberg-Helmholz (GWH) (RHF, UHF, ROHF)
     * Superposition of Atomic Densities (SAD) (RHF, UHF, ROHF)
     * Given density matrix (RHF, UHF, ROHF)
+    * MINAO (RHF) — Projection of minimal ANO basis occupations (ANO-RCC-MB)
 * Convergence algorithms
     * Damping (RHF, UHF, ROHF)
-    * Optimal Damping (RHF, ROHF)
+    * Optimal Damping (RHF, UHF, ROHF)
     * DIIS (RHF, UHF, ROHF)
+    * SOSCF (RHF) — DIIS→Second-Order SCF automatic switching
+    * ADIIS (RHF) — Augmented DIIS (JCP 132, 054109 (2010))
+    * EDIIS (RHF) — Energy DIIS (JCP 116, 8255 (2002))
+    * AEDIIS (RHF) — Automatic EDIIS→ADIIS→DIIS switching
 * Molecular integrals
     * Overlap integrals
       * McMurchie-Davidson algorithm (s-, p-, d-, f-, g-, h-, and i-orbitals)
-    * Kinetic energy and nuclear attraction integrals 
+    * Kinetic energy and nuclear attraction integrals
       * McMurchie-Davidson algorithm (s-, p-, d-, f-, g-, h-, and i-orbitals)
       * Obara-Saika algorithm (s-, p-, d-, and f-orbitals)
     * Electron repulsion integrals
-      *  McMurchie-Davidson algorithm (s-, p-, d-, f-, g-, h-, and i-orbitals)
-      *  Head-Godon-Pople algorithm (s- and p-orbitals)
-      * Swartz Screening
+      * Rys quadrature (shell quartets involving d-orbitals or higher)
+      * McMurchie-Davidson algorithm (fallback for all angular momenta)
+      * Head-Gordon-Pople algorithm (s- and p-orbital only quartets)
+      * Schwarz Screening
     * Electron repulsion integrals for density fitting (RI approximation)
       * McMurchie-Davidson algorithm (s-, p-, d-, f-, and g-orbitals)
-      * Head-Godon-Pople algorithm (s-, p-, and d-orbitals for basis functions, s-, p-, d-, f-, and g-orbitals for auxiliary basis functions)
+      * Head-Gordon-Pople algorithm (s-, p-, and d-orbitals for basis functions, s-, p-, d-, f-, and g-orbitals for auxiliary basis functions)
     * Boys function
 * Charge analysis
     * Mulliken population analysis (RHF, UHF, ROHF)
 * Bond order analysis
     * Mayer bond order (RHF, UHF, ROHF)
     * Wiberg bond order (RHF, UHF, ROHF)
+* Energy Gradient
+    * Analytical energy gradient (RHF, UHF)
+* Energy Hessian
+    * Analytical Hessian (RHF) — skeleton (1e/2e/Vnn) + CPHF response
+    * Vibrational frequency analysis (harmonic, with translation/rotation projection)
+* Geometry Optimization
+    * Quasi-Newton methods: BFGS, DFP, SR1
+    * Newton-Raphson with analytical Hessian
+    * Conjugate gradient methods: Fletcher-Reeves, Polak-Ribière, Hestenes-Stiefel, Dai-Yuan
+    * GDIIS (Geometry DIIS)
+    * Steepest Descent
+    * Armijo backtracking line search (Quasi-Newton, Conjugate Gradient, Steepest Descent)
+    * Translation and rotation projection
 * Export
     * Export wave function information in the Molden format for visualization
-        * Tested by [Avogadro](https://avogadro.cc/) and [Pegamoid](https://github.com/Jellby/Pegamoid) 
-      ![Orbital](/doc/images/orbital.png)
-      *Resulting molecular orbital of Benzene*
-    
+        * Tested by [MOrbVis](https://yasuaki-ito.github.io/morbvis/), [Avogadro](https://avogadro.cc/), and [Pegamoid](https://github.com/Jellby/Pegamoid)
+      ![Orbital renderred by MOrbVis](/doc/images/orbital.png)
+      *Resulting molecular orbital of Benzene by MOrbVis*
+* CPU-only Backend (`--cpu`)
+    * All HF methods (RHF, UHF, ROHF) with all ERI storage methods
+    * All post-HF methods (MP2, MP3, MP4, CC2, CCSD, CCSD(T), FCI)
+    * All excited state methods (CIS, ADC(2), ADC(2)-x, EOM-MP2, EOM-CC2, EOM-CCSD)
+    * Analytical energy gradient (RHF, UHF) and geometry optimization
+    * Analytical Hessian (RHF) with CPHF response, vibrational frequencies, and Newton-Raphson optimization
+    * Population/bond order analysis and Molden export
+    * Parallelized with OpenMP
+
+
+
 ### Todo / Not Implemented yet
 * Convergence algorithms
   * Optimal Damping (UHF)
-  * EDIIS
-  * ADIIS
+  * ADIIS/EDIIS/AEDIIS (UHF, ROHF)
 * Initial Guess
   * Random
   * Load the precomputed coefficients/Fock matrix
-* Post-Hartree-Fock methods
-  * Configuration Interaction (CI)
 * Excited State Methods
-  * Algebraic Diagrammatic Construction (ADC)
-  * Equation-of-Motion Coupled Cluster (EOM-CC)
   * Time-Dependent Hartree-Fock (TDHF)
+* Energy Gradient
+  * RI-native gradient (3-center integral derivatives)
+  * Post-HF energy gradient (MP2, CCSD, etc.)
+* Energy Hessian
+  * Analytical h1ao/s1ao derivatives (currently uses finite differences)
+  * UHF Hessian
 * Density Functional Theory (DFT)
 * GPU implementation
   * Total spin (UHF)
@@ -79,6 +135,8 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
 ## Installation
 
 ### Prerequisites
+
+#### GPU mode (default)
 * Hardware
   * NVIDIA GPU with CUDA Compute Capability 8.0, 8.6, 9.0 or later
   * x86_64 / ARM architecture
@@ -88,6 +146,12 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
   * NVIDIA CUDA Toolkit 12.9 or later
   * cuBLAS 12.9 or later
   * cuSOLVER 11.7 or later
+  * [Eigen](https://eigen.tuxfamily.org/) 3.4+ (automatically downloaded via CMake FetchContent)
+  * [OpenBLAS](https://www.openblas.net/) (optional but recommended, `sudo apt install libopenblas-dev` on Ubuntu) — automatically detected by CMake; significantly accelerates CPU-mode computation
+
+#### CPU-only mode (`--cpu`)
+When a GPU is available, pass `--cpu` to force CPU execution. All features are supported with OpenMP parallelization.
+No additional dependencies beyond the GPU mode prerequisites are required.
 
 
 ### Directory Structure
@@ -101,6 +165,8 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
 │   └─ html/
 ├─ include/
 ├─ parameter_recipe/
+├─ python/
+│   └─ gansu/
 ├─ script/
 ├─ src/
 │   └─ boys/
@@ -108,10 +174,12 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
 ├─ xyz/
 │   ├─ large_molecular/
 │   ├─ larger_molecular/
-│   └─ monatomic/
+│   ├─ monatomic/
+│   └─ optimization/
 ├─ CMakeLists.txt
+├─ pyproject.toml
 ├─ LICENSE
-├─ Parameter.md
+├─ doc/parameters.md
 └─ README.md
 ```
 
@@ -124,6 +192,7 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
 | `doc/html/` | Contains the Doxygen-generated documentation |
 | `include/` | Contains the header files |
 | `parameter_recipe/` | Contains the parameter recipes for convenience |
+| `python/gansu/` | Python package (`import gansu`) |
 | `script/` | Script files |
 | `src/` | Contains the source files |
 | `src/boys/` | Contains a precomputed file for the Boys function |
@@ -132,9 +201,11 @@ GANSU (GPU Accelerated Numerical Simulation Utility) is an open-source quantum c
 | `xyz/large_molecular/` | Contains the XYZ files for large molecules (e.g., fullerene.xyz). RI approximation (density fitting) may be necessary for them. |
 | `xyz/larger_molecular/` | Contains the XYZ files for larger molecules (e.g., C720.xyz). Direct-SCF may be necessary for them. |
 | `xyz/monatomic/` | Contains the XYZ files for monatomic molecules (e.g., H.xyz) |
+| `xyz/optimization/` | Contains the XYZ files with distorted geometries for geometry optimization tests (e.g., H2_stretched.xyz) |
 | `CMakeLists.txt` | CMake configuration file |
+| `pyproject.toml` | Python package configuration for pip |
 | `LICENSE` | License file |
-| `Parameter.md` | Parameter overview and description |
+| `doc/parameters.md` | Parameter overview and description |
 | `README.md` | Project overview and installation instructions |
 
 ### Build instructions
@@ -156,70 +227,66 @@ make
 ```
 4. Run the H2 molecule example:
 ``` bash
-./HF_main -x ../xyz/H2.xyz -g ../basis/sto-3g.gbs -m RHF
+./gansu -x ../xyz/H2.xyz -g sto-3g -m RHF
 ```
 
 > [!NOTE]
 > To enable support for higher angular momentum orbitals in the RI approximation, uncomment the relevant lines in CMakeLists.txt. Be aware that doing so may result in a substantially longer compilation time.
 
 ### Usage
-Usage
-```
-./HF_main [options]
-```
 
-Please see [Parameters](/Parameter.md) for options.
+#### Quick Examples
 
-Short options:
+```bash
+# RHF energy
+./gansu -x ../xyz/H2O.xyz -g sto-3g
 
-| Short option | Long option | Description |
-| --- | --- | --- |
-| `-m` | `--method` | Method (RHF, UHF, ROHF) |
-| `-v` | `--verbose` | Verbose mode |
-| `-p` | `--parameter_file` | Parameter recipe file |
-| `-x` | `--xyzfilename` | XYZ file |
-| `-g` | `--gbsfilename` | Gaussian basis set file |
-| `-ag` | `--auxiliary_gbsfilename` | Gaussian auxiliary basis set file |
-| `-c` | `--charge` | Charge of the molecule |
+# CCSD correlation energy
+./gansu -x ../xyz/H2O.xyz -g cc-pvdz --post_hf_method ccsd
 
-#### Examples
+# Geometry optimization
+./gansu -x ../xyz/optimization/H2_stretched.xyz -g cc-pvdz -r optimize
 
-##### Example 1: H2 molecule
-``` bash
-./HF_main -x ../xyz/H2.xyz -g ../basis/sto-3g.gbs -m RHF
+# List available basis sets
+./gansu --list-basis
 ```
 
-##### Example 2: H2O molecule using a parameter recipe file
-Command-line option "-p" specifies the parameter recipe file that contains pre-defined parameters for the calculation.
+> [!TIP]
+> Basis sets can be specified by name (e.g., `-g cc-pvdz`) or by full path (e.g., `-g ../basis/cc-pvdz.gbs`).
 
-How to give the parameter recipe file:
-``` bash
-./HF_main -p ../parameter_recipe/RHF_OptimalDamping.txt -x ../xyz/H2O.xyz -g ../basis/cc-pvdz.gbs
+#### Python API
+
+```python
+import gansu
+
+gansu.init()
+r = gansu.Molecule("H2O.xyz", basis="cc-pvdz").run(post_hf="ccsd")
+print(f"Energy: {r.total_energy + r.post_hf_energy:.8f} Hartree")
+gansu.finalize()
 ```
-This command is equivalent to the following command:
-``` bash
-./HF_main --parameter_file ../parameter_recipe/RHF_OptimalDamping.txt --xyzfilename ../xyz/H2O.xyz --gbsfilename ../basis/cc-pvdz.gbs
+
+#### Web UI (GANSU-UI)
+
+```bash
+# 1. Build C++ (if not already done)
+make
+
+# 2. Build frontend (first time only, requires npm)
+make ui
+
+# 3. Start server
+make serve
+# → Open http://localhost:8000 in browser
 ```
 
+The Web UI provides a browser-based interface for running calculations on a remote GPU server. No local GPU required on the client.
 
+#### Documentation
 
-The contents of the parameter recipe file RHF_OptimalDamping.txt are as follows:
-```
-xyzfilename = ../xyz/H2O.xyz
-gbsfilename = ../basis/sto-3g.gbs
-method = RHF
-convergence_method = OptimalDamping
-```
-> [!NOTE]
-> Parameters in the recipe file are overwritten by the command-line options.
-
-
-##### Example 3: Fullerene (C60) molecule using RI approximation
-If the molecule is large, it is recommended to use the RI approximation (density fitting) to reduce the memory usage. The auxiliary basis set file is required for the RI approximation.
-
-``` bash
-./HF_main -x ../xyz/large_molecular/fullerene.xyz -g ../basis/sto-3g.gbs --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs
-```
+- **[CLI Usage Guide](doc/usage_cli.md)** — Full command-line reference with copy-paste examples
+- **[Python API Guide](doc/usage_python.md)** — Python interface with scripting examples
+- **[C API Reference](doc/usage_c_api.md)** — Language-agnostic C interface (C/Rust/Julia/JS/...)
+- **[Parameters](doc/parameters.md)** — Complete parameter list and defaults
 
 
 ## License [![BSD 3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-orange)](https://opensource.org/licenses/BSD-3-Clause)
@@ -235,6 +302,10 @@ located in the root directory of this source tree or at:
 https://opensource.org/licenses/BSD-3-Clause
 
 ## Publications
+  1. Nobuya Yokogawa, Yasuaki Ito, Satoki Tsuji, Haruto Fujii, Kanta Suzuki, Koji Nakano, Victor Parque, Akihiko Kasagi, GPU-Accelerated One-Electron Integral Computation for Quantum Chemistry, Concurrency and Computation: Practice and Experience, vol. 38, no. 5, e70628, 2026. ([DOI](https://doi.org/10.1002/cpe.70628))
+  1. Kanta Suzuki, Yasuaki Ito, Haruto Fujii, Nobuya Yokogawa, Satoki Tsuji, Koji Nakano, Victor Parque, Akihiko Kasagi, Efficient GPU Implementations of Three-Center Two-Electron Repulsion Integrals, Concurrency and Computation: Practice and Experience, vol. 37, no. 25-26, e70328, 2025. ([DOI](https://doi.org/10.1002/cpe.70328))
+  1. Satoki Tsuji, Yasuaki Ito, Nobuya Yokogawa, Kanta Suzuki, Koji Nakano, Victor Parque and Akihiko Kasagi, A GPU Implementation of the Second- and Third-Order Møller-Plesset Perturbation Theory, in Proc. of International Symposium on Computing and Networking Workshops, pp. 90-96, Yamagata, Yamagata, November 2025. ([DOI](https://doi.ieeecomputersociety.org/10.1109/CANDARW68385.2025.00023))
+  1. Hong Gao, Yasuaki Ito, Koji Nakano, Satoshi Imamura, Akihiko Kasagi and Satoki Tsuji, Fully GPU-Accelerated Full Configuration Interaction for Exact Molecular Ground-state Energy Calculation, in Proc. of International Symposium on Computing and Networking, pp. 48-57, Yamagata, Yamagata, November 2025. ([DOI](https://doi.ieeecomputersociety.org/10.1109/CANDAR68384.2025.00014))
   1. Kanta Suzuki, Yasuaki Ito, Nobuya Yokogawa, Satoki Tsuji, Koji Nakano, Victor Parque and Akihiko Kasagi, GPU Acceleration of RI-RMP2 Correlation Energy Computation, in Proc. of International Symposium on Computing and Networking, pp. 174-180, Yamagata, Yamagata, November 2025. ([DOI](https://doi.ieeecomputersociety.org/10.1109/CANDAR68384.2025.00031))
   1. Satoki Tsuji, Yasuaki Ito, Haruto Fujii, Nobuya Yokogawa, Kanta Suzuki, Koji Nakano, Victor Parque, Akihiko Kasagi, GPU-Accelerated Fock Matrix Computation with Efficient Reduction, Applied Sciences, vol. 15, no. 9, 4779, April 2025. ([DOI](https://doi.org/10.3390/app15094779))
   1. Haruto Fujii, Yasuaki Ito, Nobuya Yokogawa, Kanta Suzuki, Satoki Tsuji, Koji Nakano, Victor Parque, Akihiko Kasagi, Efficient GPU Implementation of the McMurchie-Davidson Method for Shell-Based ERI Computations, Applied Sciences, vol. 15, no. 5, 2572, February 2025. ([DOI](https://doi.org/10.3390/app15052572))

@@ -2,6 +2,7 @@
 #include <sycl/sycl.hpp>
 //#include <dpct/dpct.hpp>
 #include "eri.hpp"
+#include <cassert>
 
 namespace gansu {
 /*
@@ -39,12 +40,15 @@ static inline real_t antisym_eri(const real_t *__restrict__ eri_mo,
     return prqs - psqr;
 }
 
+//Below is moved to gpu_manager.hpp
+/*
 inline void require_fp64(const sycl::queue& q)
 {
     if (!q.get_device().has(sycl::aspect::fp64)) {
         throw std::runtime_error("FP64 not supported on selected SYCL device");
     }
 }
+*/
 
 template <typename T>
 //[[nodiscard]] inline T atomic_add(T* addr, T value) noexcept

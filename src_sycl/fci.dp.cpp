@@ -12,14 +12,16 @@
  *
  * SPDX-License-Identifier: BSD-3-Clause
  */
- 
+#ifndef GANSU_CPU_ONLY
 #include <sycl/sycl.hpp>
+#include <oneapi/mkl.hpp>
+#include <oneapi/mkl/lapack.hpp>
+#endif
+ 
 //#include <omp.h>
 #include <cmath>
 #include <utility>
 #include <iostream>
-#include <oneapi/mkl.hpp>
-#include <oneapi/mkl/lapack.hpp>
 #include <thread>
 #include <algorithm>
 

@@ -43,7 +43,8 @@ void RysERI_wrapper(double *g_int2e, const PrimitiveShell *g_shell,
                     const size_t head_ket);
 
 // Hash version: writes to hash table instead of dense array
-void RysERI_Hash(
+SYCL_EXTERNAL
+void RysERI_Hash(sycl::nd_item<1> item_ct1,
     unsigned long long* hash_keys,
     double* hash_values,
     size_t hash_capacity_mask,
