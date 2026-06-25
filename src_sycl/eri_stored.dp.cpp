@@ -159,7 +159,7 @@ void transform_ao_eri_to_mo_eri_full(const double *d_eri_ao, const double *d_C,
         Adjust the work-group size if needed.
         */
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.parallel_for(
                 sycl::nd_range<1>(blocks * threads, threads),
@@ -660,7 +660,7 @@ void check_moeri(const double* d_eri_mo,
     size_t total = (size_t)num_basis * num_basis * num_basis * num_basis;
     const int num_blocks = (int)((total + num_threads - 1) / num_threads);
     sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
-    require_fp64(workq);
+    gpu::require_fp64(workq);
 
     {
         workq.submit([&](sycl::handler &cgh) {
@@ -810,7 +810,7 @@ double mp2_from_aoeri_via_full_moeri(
         Adjust the work-group size if needed.
         */
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(blocks * threads),
@@ -902,7 +902,7 @@ real_t mp2_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
     q_ct1.memset(d_mp2_energy, 0.0, sizeof(real_t)).wait();
 
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         q_ct1.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
@@ -1103,7 +1103,7 @@ double mp2_from_aoeri_via_required_moeri(
         const int threads_per_block = 256;
         const size_t num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
-        require_fp64(workq);
+        gpu::require_fp64(workq);
 
         workq.submit([&](sycl::handler& h) {
             h.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
@@ -1434,7 +1434,7 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         Adjust the work-group size if needed.
         */
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct5 = &d_mp3_energy[0];
@@ -1468,7 +1468,7 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct5 = &d_mp3_energy[1];
@@ -1502,7 +1502,7 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct5 = &d_mp3_energy[2];
@@ -1737,7 +1737,7 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
 //        size_t shmem = (size_t)num_threads * sizeof(double);
 
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
@@ -1781,7 +1781,7 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
 //        size_t shmem = (size_t)num_threads * sizeof(double);
 
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct4 = &d_mp3_energy[0];
@@ -1810,7 +1810,7 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
 //        size_t shmem = (size_t)num_threads * sizeof(double);
 
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct4 = &d_mp3_energy[1];
@@ -1839,7 +1839,7 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
 //        size_t shmem = (size_t)num_threads * sizeof(double);
 
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.submit([&](sycl::handler &cgh) {
                 auto d_mp3_energy_ct4 = &d_mp3_energy[2];
@@ -1914,7 +1914,7 @@ double mp2_from_full_moeri(
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
         {
-            require_fp64(workq);
+            gpu::require_fp64(workq);
 
             workq.parallel_for(
                 sycl::nd_range<1>(blocks * threads, threads),
@@ -2301,7 +2301,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e1 = q_ct1.submit([&](sycl::handler &h){
                          h.parallel_for(sycl::nd_range<1>(blocks_oooo * threads, threads),
@@ -2317,7 +2317,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e2 = q_ct1.submit([&](sycl::handler &h){
                          h.depends_on(e1);
@@ -2334,7 +2334,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e3 = q_ct1.submit([&](sycl::handler &h){
                          h.depends_on(std::vector<sycl::event>{e1, e2});
@@ -2369,7 +2369,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e1 = q_ct1.submit([&](sycl::handler &h){
                        h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
@@ -2394,7 +2394,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e2 = q_ct1.submit([&](sycl::handler &h){
                        h.depends_on(e_gemm1);
@@ -2424,7 +2424,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e3 = q_ct1.submit([&](sycl::handler &h){
                     h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
@@ -2439,7 +2439,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e4 = q_ct1.submit([&](sycl::handler &h){
                     h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
@@ -2470,7 +2470,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     Adjust the work-group size if needed.
     */
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         e1 = q_ct1.submit([&](sycl::handler &cgh) {
             auto red = sycl::reduction(d_groundE_3rd, sycl::plus<double>());
@@ -3474,7 +3474,7 @@ void compute_t_amplitude(const real_t* __restrict__ d_eri_mo,
         const int num_threads = 256;
         const int num_blocks = (total + num_threads - 1) / num_threads;
         {
-            require_fp64(q_ct1);
+            gpu::require_fp64(q_ct1);
 
             q_ct1.parallel_for(
                 sycl::nd_range<1>(num_blocks * num_threads, num_threads),
@@ -3848,7 +3848,7 @@ real_t compute_ccsd_energy(const real_t* __restrict__ d_eri_mo,
     const int num_threads = 256;
     const int num_blocks = (total + num_threads - 1) / num_threads;
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         q_ct1.submit([&](sycl::handler &cgh) {
             cgh.parallel_for(
@@ -4028,7 +4028,7 @@ void intialize_ccsd_amplitudes(const real_t* __restrict__ d_eri_mo,
     const int num_threads = 256;
     const int num_blocks = (total + num_threads - 1) / num_threads;
     sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
-    require_fp64(workq);
+    gpu::require_fp64(workq);
     {
 
         workq.parallel_for(
@@ -4733,7 +4733,7 @@ real_t compute_ccsd_t_energy(const real_t* __restrict__ d_eri_mo,
         std::cout << "Computing CCSD(T) energy with full parallelization over (i,j,k,a,b,c) ..." << std::endl;
 //        compute_ccsd_t_energy_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, d_E_CCSD_T);
     {
-        require_fp64(q_ct1);
+        gpu::require_fp64(q_ct1);
 
         q_ct1.submit([&](sycl::handler &cgh) {
             cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
@@ -4845,8 +4845,6 @@ real_t ccsd_spatial_orbital_naive(const real_t* __restrict__ d_eri_ao,
                             const int num_basis, const int num_occ,
                             const bool computing_ccsd_t, real_t* ccsd_t_energy)
 {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     const int N = num_basis;
     const int nocc = num_occ;
@@ -5263,7 +5261,8 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
                             const real_t* __restrict__ d_coefficient_matrix,
                             const real_t* __restrict__ d_orbital_energies,
                             const int num_basis, const int num_occ,
-                            const bool computing_ccsd_t, real_t* ccsd_t_energy)
+                            const bool computing_ccsd_t, real_t* ccsd_t_energy,
+                            real_t** d_t1_out, real_t** d_t2_out)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
@@ -6099,6 +6098,16 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         }
     }
 
+    // Optionally copy converged T1/T2 to new device allocations for EOM-CCSD
+    if (d_t1_out) {
+        *d_t1_out = tracked_syclMalloc<real_t>(t1Size, q_ct1);
+        q_ct1.memcpy(*d_t1_out, t1.data(), t1Size * sizeof(real_t)).wait();
+    }
+    if (d_t2_out) {
+        *d_t2_out = tracked_syclMalloc<real_t>(t2Size, q_ct1);
+        q_ct1.memcpy(*d_t2_out, t2v.data(), t2Size * sizeof(real_t)).wait();
+    }
+
     // Free pre-allocated GPU buffers
     tracked_syclFree(d_gpu_pool);  // single deallocation for all GPU buffers
 
@@ -6578,7 +6587,7 @@ real_t ERI_Stored_RHF::compute_ccsd_energy() {
     } else if (ccsd_algorithm_ == 1) {
         E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr);
     } else {
-        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr);
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, nullptr, nullptr);
     }
 
     std::cout << "CCSD energy: " << E_CCSD << " Hartree" << std::endl;
@@ -6609,7 +6618,7 @@ real_t ERI_Stored_RHF::compute_ccsd_t_energy() {
     } else if (ccsd_algorithm_ == 1) {
         E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy);
     } else {
-        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy);
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, nullptr, nullptr);
     }
 
     std::cout << "CCSD correction energy: " << E_CCSD << " Hartree" << std::endl;
