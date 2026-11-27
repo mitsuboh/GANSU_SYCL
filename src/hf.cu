@@ -32,6 +32,7 @@
 
 #include "profiler.hpp"
 #include "progress.hpp"
+#include "ecp_integrals.hpp"
 #include "geometry_optimizer.hpp"
 
 #include <Eigen/Dense>
@@ -126,6 +127,18 @@ HF::HF(const Molecular& molecular, const ParameterManager& parameters) :
     }else if(post_hf_method_str == "mp2"){
         std::cout << "Message: Post-HF method is MP2." << std::endl;
         post_hf_method_ = PostHFMethod::MP2;
+    }else if(post_hf_method_str == "scs_mp2" || post_hf_method_str == "scs-mp2"){
+        std::cout << "Message: Post-HF method is SCS-MP2." << std::endl;
+        post_hf_method_ = PostHFMethod::SCS_MP2;
+    }else if(post_hf_method_str == "sos_mp2" || post_hf_method_str == "sos-mp2"){
+        std::cout << "Message: Post-HF method is SOS-MP2." << std::endl;
+        post_hf_method_ = PostHFMethod::SOS_MP2;
+    }else if(post_hf_method_str == "lt_mp2" || post_hf_method_str == "lt-mp2" || post_hf_method_str == "laplace_mp2"){
+        std::cout << "Message: Post-HF method is LT-MP2 (Laplace-transformed)." << std::endl;
+        post_hf_method_ = PostHFMethod::LT_MP2;
+    }else if(post_hf_method_str == "lt_sos_mp2" || post_hf_method_str == "lt-sos-mp2" || post_hf_method_str == "laplace_sos_mp2"){
+        std::cout << "Message: Post-HF method is LT-SOS-MP2 (Laplace-transformed, opposite-spin only)." << std::endl;
+        post_hf_method_ = PostHFMethod::LT_SOS_MP2;
     }else if(post_hf_method_str == "mp3"){
         std::cout << "Message: Post-HF method is MP3." << std::endl;
         post_hf_method_ = PostHFMethod::MP3;
@@ -181,6 +194,39 @@ HF::HF(const Molecular& molecular, const ParameterManager& parameters) :
     // Set the spin type for excited states
     spin_type_ = toLowerCase(parameters.get<std::string>("spin_type"));
 
+    // Frozen core
+    {
+        std::string fc_str = toLowerCase(parameters.get<std::string>("frozen_core"));
+        if (fc_str == "none" || fc_str == "0") {
+            num_frozen_core_ = 0;
+        } else if (fc_str == "auto") {
+            num_frozen_core_ = 0;
+            for (size_t i = 0; i < atoms.size(); i++) {
+                int Z = atoms[i].atomic_number;
+                if      (Z >= 3  && Z <= 10) num_frozen_core_ += 1;  // Li-Ne: 1s
+                else if (Z >= 11 && Z <= 18) num_frozen_core_ += 5;  // Na-Ar: 1s2s2p
+                else if (Z >= 19 && Z <= 36) num_frozen_core_ += 9;  // K-Kr: 1s2s2p3s3p
+                else if (Z >= 37 && Z <= 54) num_frozen_core_ += 18; // Rb-Xe: +3d4s4p
+            }
+        } else {
+            num_frozen_core_ = std::stoi(fc_str);
+        }
+        if (num_frozen_core_ < 0 || (num_frozen_core_ > 0 && num_frozen_core_ >= num_electrons / 2)) {
+            throw std::runtime_error("Invalid frozen_core: " + fc_str +
+                " (must be < " + std::to_string(num_electrons / 2) + " occupied orbitals)");
+        }
+        if (num_frozen_core_ > 0 && post_hf_method_ != PostHFMethod::None) {
+            std::cout << "Frozen core: " << num_frozen_core_ << " orbitals frozen, "
+                      << (num_electrons / 2 - num_frozen_core_) << " active occupied, "
+                      << (num_basis - num_electrons / 2) << " virtual" << std::endl;
+        }
+    }
+
+    // ECP data from Molecular
+    has_ecp_ = molecular.has_ecp();
+    if (has_ecp_) {
+        ecp_data_ = molecular.get_all_ecps();
+    }
 
     // print all the values of boys function for the test (temporary implementation)
     if(verbose){
@@ -230,8 +276,8 @@ void HF::compute_nuclear_repulsion_energy() {
             real_t dy = atom1.coordinate.y - atom2.coordinate.y;
             real_t dz = atom1.coordinate.z - atom2.coordinate.z;
             real_t r = std::sqrt(dx*dx + dy*dy + dz*dz);
-            real_t z1 = atom1.atomic_number;
-            real_t z2 = atom2.atomic_number;
+            real_t z1 = atom1.effective_charge;
+            real_t z2 = atom2.effective_charge;
             assert(r != 0.0);
             nuclear_repulsion_energy += z1 * z2 / r;
         }
@@ -243,8 +289,138 @@ void HF::compute_nuclear_repulsion_energy() {
 void HF::compute_core_hamiltonian_matrix() {
     PROFILE_FUNCTION();
 
-    // compute the core Hamiltonian matrix
+    // DEBUG: dump all cgto_norms
+    cgto_normalization_factors.toHost();
+    std::cout << "[NORM-DBG] cgto_norms:" << std::endl;
+    for (size_t i = 0; i < std::min((size_t)15, (size_t)num_basis); i++)
+        std::cout << "  norms[" << i << "] = " << std::setprecision(6) << cgto_normalization_factors.host_ptr()[i] << std::endl;
+
+    // compute the core Hamiltonian matrix (T + V_nuc with effective charges)
     gpu::computeCoreHamiltonianMatrix(shell_type_infos, atoms.device_ptr(), primitive_shells.device_ptr(), boys_grid.device_ptr(), cgto_normalization_factors.device_ptr(), overlap_matrix.device_ptr(), core_hamiltonian_matrix.device_ptr(),atoms.size(), num_basis, int1e_method, verbose);
+
+    // Add ECP contribution if present
+    if (has_ecp_) {
+        std::cout << "[ECP] Computing ECP integrals..." << std::endl;
+
+        // Download primitive shells, norms, atoms to host for CPU ECP computation
+        primitive_shells.toHost();
+        cgto_normalization_factors.toHost();
+        atoms.toHost();
+        core_hamiltonian_matrix.toHost();
+
+        // Diagnostic: dump normalization info for I atom basis
+        {
+            const auto* sh = primitive_shells.host_ptr();
+            const auto* norms = cgto_normalization_factors.host_ptr();
+            int np = primitive_shells.size();
+
+            // Find I atom primitives (last atom typically)
+            std::cout << "[ECP] ALL primitives:" << std::endl;
+            for (int i = 0; i < np; i++) {
+                std::cout << "  prim[" << i << "]: atom=" << sh[i].atom_index << " basis=" << sh[i].basis_index << " type=" << sh[i].shell_type << " exp=" << sh[i].exponent << " coeff=" << sh[i].coefficient << std::endl;
+            }
+
+            // Test: compute <s_I|exp(-zeta*r^2)|s_I> manually for first I s-shell
+            // Find first I s-shell primitives
+            std::vector<size_t> i_s_prims;
+            size_t i_basis_start = 99999;
+            for (int i = 0; i < np; i++) {
+                if (sh[i].atom_index == (int)atoms.size() - 1 && sh[i].shell_type == 0) {
+                    if (i_basis_start == 99999) i_basis_start = sh[i].basis_index;
+                    if (sh[i].basis_index == i_basis_start)
+                        i_s_prims.push_back(i);
+                }
+            }
+            // Test with single-primitive s-shell: basis=7 (exp=0.28697, coeff=1)
+            {
+                size_t b7 = 99999;
+                std::vector<size_t> b7_prims;
+                for (int i = 0; i < np; i++) {
+                    if (sh[i].atom_index == 1 && sh[i].shell_type == 0 && std::abs(sh[i].exponent - 0.28697) < 0.001) {
+                        if (b7 == 99999) b7 = sh[i].basis_index;
+                        b7_prims.push_back(i);
+                    }
+                }
+                if (!b7_prims.empty()) {
+                    double zeta = 0.8589806, d_ecp = -1.6979585;
+                    double val = 0.0;
+                    for (size_t ip : b7_prims) {
+                        for (size_t jp : b7_prims) {
+                            double gamma = sh[ip].exponent + sh[jp].exponent + zeta;
+                            double Na = ecp_integral::primitive_norm(sh[ip].exponent, 0, 0, 0);
+                            double Nb = ecp_integral::primitive_norm(sh[jp].exponent, 0, 0, 0);
+                            double pv = d_ecp * std::pow(M_PI/gamma, 1.5);
+                            val += sh[ip].coefficient * sh[jp].coefficient * Na * Nb * pv;
+                        }
+                    }
+                    val *= norms[b7] * norms[b7];
+                    std::cout << "[ECP] Manual basis=7 <s|V(n=2)|s> = " << std::setprecision(8) << val
+                              << " (PySCF: -0.43042759, cgto_norm=" << norms[b7] << ")" << std::endl;
+                }
+            }
+        }
+
+        std::vector<double> V_ecp((size_t)num_basis * num_basis, 0.0);
+
+        ecp_integral::compute_ecp_matrix(
+            primitive_shells.host_ptr(), primitive_shells.size(),
+            cgto_normalization_factors.host_ptr(),
+            num_basis,
+            atoms.host_ptr(), atoms.size(),
+            ecp_data_,
+            V_ecp.data());
+
+        // Print hcore diagonal after ECP addition
+        std::cout << "[ECP] hcore diagonal after ECP (I block):" << std::endl;
+        for (int i = 5; i < std::min(15, (int)num_basis); i++)
+            std::cout << "  hcore[" << i << "] = " << std::setprecision(6)
+                      << core_hamiltonian_matrix.host_ptr()[i*num_basis+i] + V_ecp[i*num_basis+i] << std::endl;
+
+        // Print hcore diagonal BEFORE ECP
+        std::cout << "[ECP] hcore diagonal BEFORE ECP (I block):" << std::endl;
+        for (int i = 5; i < std::min(15, (int)num_basis); i++)
+            std::cout << "  T+V[" << i << "] = " << std::setprecision(6)
+                      << core_hamiltonian_matrix.host_ptr()[i*num_basis+i] << std::endl;
+
+        // Print I-I block (indices 5-14, 10x10)
+        std::cout << "[ECP] I-I block V[5:15, 5:15]:" << std::endl;
+        for (int i = 5; i < std::min(15, (int)num_basis); i++) {
+            std::cout << "  [" << i << "]";
+            for (int j = 5; j < std::min(15, (int)num_basis); j++)
+                std::cout << " " << std::setw(8) << std::setprecision(4) << std::fixed << V_ecp[i*num_basis+j];
+            std::cout << std::endl;
+        }
+
+        // Diagnostic: print ECP matrix summary
+        {
+            double max_abs = 0.0, trace = 0.0;
+            for (int i = 0; i < num_basis; i++) {
+                trace += V_ecp[i * num_basis + i];
+                for (int j = 0; j < num_basis; j++)
+                    max_abs = std::max(max_abs, std::abs(V_ecp[i * num_basis + j]));
+            }
+            std::cout << "[ECP] Max |V_ECP|: " << std::setprecision(6) << max_abs
+                      << "  Trace: " << trace << std::endl;
+            // Print first 5x5 block
+            std::cout << "[ECP] V_ECP[0:5,0:5]:" << std::endl;
+            for (int i = 0; i < std::min(5, (int)num_basis); i++) {
+                std::cout << "  ";
+                for (int j = 0; j < std::min(5, (int)num_basis); j++)
+                    std::cout << std::setw(12) << std::setprecision(6) << V_ecp[i*num_basis+j];
+                std::cout << std::endl;
+            }
+        }
+
+        // Add V_ECP to core Hamiltonian (on host)
+        for (size_t i = 0; i < (size_t)num_basis * num_basis; i++) {
+            core_hamiltonian_matrix.host_ptr()[i] += V_ecp[i];
+        }
+
+        // Upload modified core Hamiltonian back to device
+        core_hamiltonian_matrix.toDevice();
+
+        std::cout << "[ECP] ECP integrals added to core Hamiltonian" << std::endl;
+    }
 
     // print the overlap and core Hamiltonian matrix
     if(verbose){
@@ -373,23 +549,31 @@ real_t HF::single_point_energy(const real_t* density_matrix_alpha, const real_t*
 
     Timer timer;
 
+    // Setup
+    report_progress("setup", 0, 0, nullptr);
+
     // compute the nuclear repulsion energy
     compute_nuclear_repulsion_energy();
     if(verbose){
         std::cout << "Nuclear repulsion energy: " << nuclear_repulsion_energy_ << std::endl;
     }
 
-
+    report_progress("setup", 1, 0, nullptr);
 
     // compute the core Hamiltonian matrix
     compute_core_hamiltonian_matrix();
 
+    // Integrals
+    report_progress("integrals", 0, 0, nullptr);
+
     // precompute the electron repulsion integrals
     precompute_eri_matrix();
 
+    report_progress("integrals", 1, 0, nullptr);
+
     // compute the transformation matrix
     compute_transform_matrix();
-    
+
 
     guess_initial_fock_matrix(density_matrix_alpha, density_matrix_beta, force_density); // guess the initial Fock matrix
 
@@ -593,6 +777,20 @@ real_t HF::solve(const real_t* density_matrix_alpha, const real_t* density_matri
             std::cout << std::scientific << std::setprecision(6);
             std::cout << "Max gradient: " << max_grad << " Hartree/Bohr" << std::endl;
             std::cout << "RMS gradient: " << rms_grad << " Hartree/Bohr" << std::endl;
+            // Per-atom coordinates and gradient (Bohr, for UI visualization)
+            std::cout << "[Geometry Step " << iter << "]" << std::endl;
+            for(int i = 0; i < num_atoms_val; i++){
+                std::cout << std::setw(4) << atomic_number_to_element_name(current_atoms[i].atomic_number)
+                          << std::fixed << std::setprecision(10)
+                          << std::setw(16) << coords[3*i+0]
+                          << std::setw(16) << coords[3*i+1]
+                          << std::setw(16) << coords[3*i+2]
+                          << std::scientific << std::setprecision(6)
+                          << std::setw(14) << -grad[3*i+0]
+                          << std::setw(14) << -grad[3*i+1]
+                          << std::setw(14) << -grad[3*i+2]
+                          << std::endl;
+            }
 
             // --- Check gradient convergence ---
             if(max_grad < grad_threshold && rms_grad < rms_grad_threshold){
@@ -967,6 +1165,12 @@ void HF::report(){
     std::cout << "Number of electrons: " << num_electrons << std::endl;
     std::cout << "Number of alpha-spin electrons: " << num_alpha_spins << std::endl;
     std::cout << "Number of beta-spin electrons: " << num_beta_spins << std::endl;
+    std::cout << "Occupied orbitals: " << num_electrons / 2 << std::endl;
+    std::cout << "Virtual orbitals: " << num_basis - num_electrons / 2 << std::endl;
+    if (num_frozen_core_ > 0) {
+        std::cout << "Frozen core orbitals: " << num_frozen_core_ << std::endl;
+        std::cout << "Active occupied orbitals: " << get_num_active_occ() << std::endl;
+    }
 
     std::cout << std::endl;
     std::cout << "[Basis Set Summary]" << std::endl;

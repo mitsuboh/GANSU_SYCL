@@ -21,6 +21,7 @@ export interface CalculationParams {
   n_excited_states: number;
   spin_type: string;
   excited_solver: string;
+  frozen_core: string;
   eri_method: string;
   auxiliary_basis: string;
   auxiliary_basis_dir: string;
@@ -53,6 +54,7 @@ export const DEFAULT_PARAMS: CalculationParams = {
   n_excited_states: 5,
   spin_type: 'singlet',
   excited_solver: 'auto',
+  frozen_core: 'none',
   eri_method: 'stored',
   auxiliary_basis: '',
   auxiliary_basis_dir: 'auxiliary_basis',
@@ -150,9 +152,23 @@ export interface SampleMolecule {
   name: string;
 }
 
+/** Progress event from structured callback */
+export interface ProgressEvent {
+  type: 'progress';
+  stage: string;
+  iteration: number;
+  total_energy?: number;
+  delta_e?: number;
+  correlation_energy?: number;
+  eigenvalues?: number[];
+  max_residual?: number;
+  residual?: number;
+}
+
 /** SSE event types */
 export type StreamEvent =
   | { type: 'line'; text: string }
+  | ProgressEvent
   | { type: 'result'; data: CalculationResult }
   | { type: 'error'; error: string; raw_output: string }
   | { type: 'done' };

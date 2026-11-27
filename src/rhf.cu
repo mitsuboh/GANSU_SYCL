@@ -19,6 +19,7 @@
 
 #include "rhf.hpp"
 #include "cphf_solver.hpp"
+#include "progress.hpp"
 #include <cassert>
 #include "ao2mo.cuh"
 
@@ -185,10 +186,23 @@ void RHF::post_process_after_scf() {
     if(post_hf_method == PostHFMethod::None){
         post_hf_energy_ = 0.0;
         return; // do nothing
-    }else if(post_hf_method == PostHFMethod::FCI){
+    }
+
+    // Report post-HF start
+    report_progress("posthf", 0, 0, nullptr);
+
+    if(post_hf_method == PostHFMethod::FCI){
         post_hf_energy_ = eri_method_->compute_fci_energy();
     }else if(post_hf_method == PostHFMethod::MP2){
         post_hf_energy_ = eri_method_->compute_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::SCS_MP2){
+        post_hf_energy_ = eri_method_->compute_scs_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::SOS_MP2){
+        post_hf_energy_ = eri_method_->compute_sos_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::LT_MP2){
+        post_hf_energy_ = eri_method_->compute_lt_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::LT_SOS_MP2){
+        post_hf_energy_ = eri_method_->compute_lt_sos_mp2_energy();
     }else if(post_hf_method == PostHFMethod::MP3){
         post_hf_energy_ = eri_method_->compute_mp3_energy();
     }else if(post_hf_method == PostHFMethod::MP4){
@@ -218,6 +232,9 @@ void RHF::post_process_after_scf() {
     }else{
         THROW_EXCEPTION("Invalid post-HF method.");
     }
+
+    // Report post-HF done
+    report_progress("posthf", 1, 0, nullptr);
 }
 
 
@@ -938,6 +955,14 @@ void RHF::report() {
             std::cout << "FCI" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::MP2){
             std::cout << "MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::SCS_MP2){
+            std::cout << "SCS-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::SOS_MP2){
+            std::cout << "SOS-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::LT_MP2){
+            std::cout << "LT-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::LT_SOS_MP2){
+            std::cout << "LT-SOS-MP2" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::MP3){
             std::cout << "MP3" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::CC2){

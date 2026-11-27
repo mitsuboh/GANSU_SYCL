@@ -101,6 +101,9 @@ int gansu_get_num_basis(gansu_handle_t h);
 /** Get number of electrons. */
 int gansu_get_num_electrons(gansu_handle_t h);
 
+/** Get number of frozen core orbitals (0 if no frozen core). */
+int gansu_get_num_frozen_core(gansu_handle_t h);
+
 /** Get number of atoms. */
 int gansu_get_num_atoms(gansu_handle_t h);
 
@@ -148,6 +151,10 @@ int gansu_get_density_matrix(gansu_handle_t h, double* buf, int buf_size);
 /** Get overlap matrix (nao x nao, row-major).
  *  @return nao*nao, or -1 on error. */
 int gansu_get_overlap_matrix(gansu_handle_t h, double* buf, int buf_size);
+
+/** Set initial density matrix for next run (enables density reuse for PES).
+ *  Pass NULL to clear. buf is nao*nao doubles, row-major. */
+int gansu_set_initial_density(gansu_handle_t h, const double* buf, int buf_size);
 
 /* ---- Progress callback ---- */
 

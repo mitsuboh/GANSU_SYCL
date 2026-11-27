@@ -67,10 +67,17 @@ export function createResultsPanel(container: HTMLElement): {
 
     // Post-HF (hide when only method is set, e.g. excited state methods)
     if (result.post_hf && (result.post_hf.correction !== undefined || result.post_hf.total_energy !== undefined)) {
+      const mol = result.molecule as any;
+      const nfrozen = mol?.num_frozen || 0;
+      const nocc = mol?.num_occ;
+      const nvir = mol?.num_vir;
+      const activeOcc = nfrozen > 0 ? nocc - nfrozen : nocc;
       html += `
         <div class="panel result-card">
-          <h3>Post-HF: ${result.post_hf.method || ''}</h3>
+          <h3>Post-HF: ${result.post_hf.method || ''}${nfrozen > 0 ? ' (frozen core)' : ''}</h3>
           <table class="result-table">
+            ${nocc !== undefined ? row('Occupied / Virtual', `${nocc} / ${nvir}`) : ''}
+            ${nfrozen > 0 ? row('Frozen Core', `${nfrozen} orbitals frozen, ${activeOcc} active occupied`) : ''}
             ${result.post_hf.correction !== undefined ? row('Correlation Energy', formatEnergy(result.post_hf.correction) + ' Hartree') : ''}
             ${result.post_hf.total_energy !== undefined ? row('Total Energy', formatEnergy(result.post_hf.total_energy) + ' Hartree') : ''}
           </table>
@@ -168,10 +175,9 @@ export function createResultsPanel(container: HTMLElement): {
     html += '</div>';
     el.innerHTML = html;
 
-    // Molden download handler
+    // Molden download handler — auto-download + manual button
     if (result.molden_content) {
-      const dlBtn = el.querySelector<HTMLButtonElement>('#download-molden');
-      dlBtn?.addEventListener('click', () => {
+      const downloadMolden = () => {
         const blob = new Blob([result.molden_content!], { type: 'chemical/x-molden' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -179,7 +185,12 @@ export function createResultsPanel(container: HTMLElement): {
         a.download = 'output.molden';
         a.click();
         URL.revokeObjectURL(url);
-      });
+      };
+      // Auto-download
+      downloadMolden();
+      // Also attach to button for re-download
+      const dlBtn = el.querySelector<HTMLButtonElement>('#download-molden');
+      dlBtn?.addEventListener('click', downloadMolden);
     }
 
     // Render orbital diagram
@@ -283,6 +294,10 @@ function renderOrbitalTable(orbitals: OrbitalEnergy[]): string {
   return html;
 }
 
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
 function escapeHtml(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return stripAnsi(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
