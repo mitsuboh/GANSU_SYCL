@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -26,8 +27,8 @@
 #ifdef GANSU_CPU_ONLY
 #include "cuda_compat.hpp"
 #else
-//#include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
+#include <sycl/sycl.hpp>
+//#include <dpct/dpct.hpp>
 #endif
 #include <cmath>
 #include "gradients.hpp"
@@ -106,7 +107,7 @@ void compute_hessian_nuclear_attraction(const sycl::nd_item<1>& item,
 
     // Loop over all nuclei C
     for (int iC = 0; iC < num_atoms; iC++) {
-        double Z_C = (double)g_atoms[iC].atomic_number;
+        double Z_C = (double)g_atoms[iC].effective_charge;
         if (Z_C == 0.0) continue;
 
         double Cx = g_atoms[iC].coordinate.x, Cy = g_atoms[iC].coordinate.y, Cz = g_atoms[iC].coordinate.z;
@@ -355,7 +356,7 @@ void compute_hessian_nuclear_attraction_cpu(double* g_hessian, const real_t* g_d
 
     // Loop over all nuclei C
     for (int iC = 0; iC < num_atoms; iC++) {
-        double Z_C = (double)g_atoms[iC].atomic_number;
+        double Z_C = (double)g_atoms[iC].effective_charge;
         if (Z_C == 0.0) continue;
 
         double Cx = g_atoms[iC].coordinate.x, Cy = g_atoms[iC].coordinate.y, Cz = g_atoms[iC].coordinate.z;

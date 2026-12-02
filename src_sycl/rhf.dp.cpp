@@ -21,6 +21,7 @@
 #include <sycl/sycl.hpp>
 #include "rhf.hpp"
 #include "cphf_solver.hpp"
+#include "progress.hpp"
 #include <cassert>
 #include "ao2mo.syh"
 
@@ -188,10 +189,23 @@ void RHF::post_process_after_scf() {
     if(post_hf_method == PostHFMethod::None){
         post_hf_energy_ = 0.0;
         return; // do nothing
-    }else if(post_hf_method == PostHFMethod::FCI){
+    }
+
+    // Report post-HF start
+    report_progress("posthf", 0, 0, nullptr);
+
+    if(post_hf_method == PostHFMethod::FCI){
         post_hf_energy_ = eri_method_->compute_fci_energy();
     }else if(post_hf_method == PostHFMethod::MP2){
         post_hf_energy_ = eri_method_->compute_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::SCS_MP2){
+        post_hf_energy_ = eri_method_->compute_scs_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::SOS_MP2){
+        post_hf_energy_ = eri_method_->compute_sos_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::LT_MP2){
+        post_hf_energy_ = eri_method_->compute_lt_mp2_energy();
+    }else if(post_hf_method == PostHFMethod::LT_SOS_MP2){
+        post_hf_energy_ = eri_method_->compute_lt_sos_mp2_energy();
     }else if(post_hf_method == PostHFMethod::MP3){
         post_hf_energy_ = eri_method_->compute_mp3_energy();
     }else if(post_hf_method == PostHFMethod::MP4){
@@ -202,6 +216,10 @@ void RHF::post_process_after_scf() {
         post_hf_energy_ = eri_method_->compute_ccsd_energy();
     }else if(post_hf_method == PostHFMethod::CCSD_T){
         post_hf_energy_ = eri_method_->compute_ccsd_t_energy();
+    }else if(post_hf_method == PostHFMethod::CCSD_DENSITY){
+        // compute_ccsd_density() runs CCSD internally and stores energy via
+        // set_post_hf_energy(); avoid redundant CCSD solve.
+        eri_method_->compute_ccsd_density();
     }else if(post_hf_method == PostHFMethod::CIS){
         eri_method_->compute_cis(get_n_excited_states());
     }else if(post_hf_method == PostHFMethod::ADC2){
@@ -217,6 +235,9 @@ void RHF::post_process_after_scf() {
     }else{
         THROW_EXCEPTION("Invalid post-HF method.");
     }
+
+    // Report post-HF done
+    report_progress("posthf", 1, 0, nullptr);
 }
 
 
@@ -931,6 +952,14 @@ workq.memcpy(eps.data(), orbital_energies.device_ptr(), N * sizeof(real_t)).wait
             std::cout << "FCI" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::MP2){
             std::cout << "MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::SCS_MP2){
+            std::cout << "SCS-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::SOS_MP2){
+            std::cout << "SOS-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::LT_MP2){
+            std::cout << "LT-MP2" << std::endl;
+        }else if(get_post_hf_method() == PostHFMethod::LT_SOS_MP2){
+            std::cout << "LT-SOS-MP2" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::MP3){
             std::cout << "MP3" << std::endl;
         }else if(get_post_hf_method() == PostHFMethod::CC2){

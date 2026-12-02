@@ -13,9 +13,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
 //#include <cuda.h>
 #include <sycl/sycl.hpp>
+#endif
 #include <cmath>
 
 #include "gradients.hpp"

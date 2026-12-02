@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -16,6 +17,10 @@
 #include "device_host_memory.hpp"
 #include "gpu_manager.hpp"
 #include "utils.hpp"
+#include "progress.hpp"
+
+#include <Eigen/Dense>
+#include <chrono>
 
 #ifndef GANSU_CPU_ONLY
  #include <sycl/sycl.hpp>
@@ -224,6 +229,7 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
     initialize_subspace(d_initial_guess);
     num_iterations_ = 0;
     int sigma_computed_ = 0;  // Track how many sigma vectors are up-to-date
+    int subspace_matrix_built_ = 0;  // Track how many columns of H are up-to-date
 
     // Eigenvalue-stability convergence tracking for non-Hermitian problems.
     // The residual can oscillate near the threshold without converging,
@@ -231,6 +237,11 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
     std::vector<real_t> prev_eigenvalues(config_.num_eigenvalues, 0.0);
     int eigenvalue_stable_count = 0;
     const int eigenvalue_stable_required = 3;
+    // Softer fallback: if eigenvalues are stable to tol for many consecutive
+    // iterations even though the residual has not converged, accept the result.
+    // Common for non-Hermitian / dense-spectrum problems (EOM-CCSD large basis).
+    int eigenvalue_only_stable_count = 0;
+    const int eigenvalue_only_stable_required = 10;
 
     bool converged = false;
 
@@ -242,15 +253,27 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
         }
 
         // Apply operator only to NEW subspace vectors (not already computed)
-        for (int i = sigma_computed_; i < subspace_dim_; ++i) {
-            linear_op_.apply(&d_subspace_vectors_[static_cast<size_t>(i) * dim_],
-                           &d_sigma_vectors_[static_cast<size_t>(i) * dim_]);
+        {
+            int n_new = subspace_dim_ - sigma_computed_;
+            auto t_start = std::chrono::high_resolution_clock::now();
+            for (int i = sigma_computed_; i < subspace_dim_; ++i) {
+                linear_op_.apply(&d_subspace_vectors_[static_cast<size_t>(i) * dim_],
+                               &d_sigma_vectors_[static_cast<size_t>(i) * dim_]);
+            }
+            sigma_computed_ = subspace_dim_;
+            q.wait_and_throw();
+            if (config_.verbose > 1 && n_new > 0) {
+                auto t_end = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+                std::cout << "  sigma: " << n_new << " vecs, "
+                          << std::fixed << std::setprecision(0) << ms << "ms ("
+                          << std::setprecision(0) << ms / n_new << "ms/vec)" << std::endl;
+            }
         }
-        sigma_computed_ = subspace_dim_;
-        q.wait_and_throw();
 
-        // Build subspace matrix
-        build_subspace_matrix();
+        // Build subspace matrix (incremental: only new columns)
+        build_subspace_matrix_incremental(subspace_matrix_built_);
+        subspace_matrix_built_ = subspace_dim_;
 
         // Solve subspace eigenvalue problem
         solve_subspace_eigenproblem();
@@ -287,10 +310,30 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
             if (eigenvalue_stable_count >= eigenvalue_stable_required) {
                 converged = true;
             }
+
+            // Softer fallback: eigenvalues stable to 10*tol for N consecutive iters,
+            // accept regardless of residual. (1e-6 boundary noise is common at
+            // the 6th decimal; 10*tol = 1e-5 still gives 5-digit eigenvalues.)
+            if (max_eval_change < 10.0 * config_.convergence_threshold) {
+                eigenvalue_only_stable_count++;
+            } else {
+                eigenvalue_only_stable_count = 0;
+            }
+            if (!converged &&
+                eigenvalue_only_stable_count >= eigenvalue_only_stable_required) {
+                if (config_.verbose > 0) {
+                    std::cout << "  Davidson: eigenvalues stable for "
+                              << eigenvalue_only_stable_required
+                              << " consecutive iters (max|r|=" << std::scientific
+                              << std::setprecision(2) << max_res
+                              << "), accepting" << std::defaultfloat << std::endl;
+                }
+                converged = true;
+            }
         }
         prev_eigenvalues = h_eigenvalues_;
 
-        if (config_.verbose > 1) {
+        {
             // Find max residual norm
             real_t max_res = *std::max_element(residual_norms_.begin(), residual_norms_.end());
             if (config_.verbose > 1) {
@@ -302,6 +345,12 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
                 std::cout << "  max|r|=" << std::scientific << std::setprecision(2) << max_res
                           << std::defaultfloat << std::endl;
             }
+            // Progress callback: [eigenvalue_0, ..., eigenvalue_k, max_residual]
+            int nev = std::min(config_.num_eigenvalues, (int)h_eigenvalues_.size());
+            std::vector<real_t> vals(nev + 1);
+            for (int i = 0; i < nev; i++) vals[i] = h_eigenvalues_[i];
+            vals[nev] = max_res;
+            report_progress("davidson", iter + 1, nev + 1, vals.data());
         }
 
         if (converged) {
@@ -326,6 +375,7 @@ bool DavidsonSolver::solve(const real_t* d_initial_guess) {
             }
             restart_subspace();
             sigma_computed_ = 0;  // Ritz vectors replaced old basis — recompute sigma
+            subspace_matrix_built_ = 0;  // Subspace matrix must be rebuilt after restart
 
             // Detect eigenvalue collapse after restart for non-Hermitian problems
             if (config_.min_eigenvalue > 0.0) {
@@ -448,7 +498,50 @@ void DavidsonSolver::initialize_subspace(const real_t *d_initial_guess) {
 // ========== Orthogonalization ==========
 
 void DavidsonSolver::orthogonalize_vectors(int start_index, int num_vectors) {
+    using Eigen::Map;
+    using Eigen::VectorXd;
+
     sycl::queue& q = queue_;
+    if (!gpu::gpu_available()) {
+        // CPU implementation using Eigen
+        for (int i = start_index; i < start_index + num_vectors; ++i) {
+            real_t* vec_i = &d_subspace_vectors_[static_cast<size_t>(i) * dim_];
+            Map<VectorXd> vi(vec_i, dim_);
+
+            // Orthogonalize against all previous vectors
+            for (int j = 0; j < i; ++j) {
+                const real_t* vec_j = &d_subspace_vectors_[static_cast<size_t>(j) * dim_];
+                Map<const VectorXd> vj(vec_j, dim_);
+                real_t proj = vj.dot(vi);
+                vi -= proj * vj;
+            }
+
+            // Normalize
+            real_t norm = vi.norm();
+
+            if (norm < 1e-12) {
+                if (config_.verbose > 0) {
+                    std::cout << "Warning: Linear dependence detected in vector "
+                             << i << ", replacing with random vector" << std::endl;
+                }
+                std::vector<real_t> h_random(dim_);
+                std::mt19937_64 rng(1234ULL + i);
+                std::normal_distribution<real_t> dist(0.0, 1.0);
+                for (int k = 0; k < dim_; ++k) {
+                    h_random[k] = dist(rng);
+                }
+                q.memcpy(vec_i, h_random.data(), dim_ * sizeof(real_t)).wait();
+
+                orthogonalize_vectors(i, 1);
+                continue;
+            }
+
+            vi *= 1.0 / norm;
+        }
+        return;
+    }
+
+    // GPU implementation
 
     using namespace oneapi::mkl::blas::column_major;
 
@@ -510,8 +603,163 @@ void DavidsonSolver::orthogonalize_vectors(int start_index, int num_vectors) {
 
 // ========== Subspace Matrix Construction ==========
 
-void DavidsonSolver::build_subspace_matrix() try {
+void DavidsonSolver::build_subspace_matrix_incremental(int old_dim) {
+    using Eigen::Map;
+    using Eigen::MatrixXd;
     sycl::queue& q = queue_;
+
+    if (old_dim <= 0 || old_dim >= subspace_dim_) {
+        // Full rebuild needed (first call or after restart)
+        build_subspace_matrix();
+        return;
+    }
+
+    // Incremental update: only compute entries involving new vectors.
+    // H is subspace_dim_ × subspace_dim_ (packed, lda = subspace_dim_).
+    // Old H was old_dim × old_dim (packed, lda = old_dim).
+    // We need to:
+    //   1. Repack old entries from lda=old_dim to lda=subspace_dim_
+    //   2. Compute new column block: H[0:subspace_dim_, old_dim:subspace_dim_] = V_all^T * Σ_new
+    //   3. Compute new row block: H[old_dim:subspace_dim_, 0:old_dim] = V_new^T * Σ_old
+
+    int new_cols = subspace_dim_ - old_dim;
+
+    if (!gpu::gpu_available()) {
+        // Step 1: Repack old H (old_dim × old_dim, lda=old_dim) → top-left of new H (lda=subspace_dim_)
+        // Work backwards to avoid overwriting data we still need
+        std::vector<real_t> old_H(old_dim * old_dim);
+        std::memcpy(old_H.data(), d_subspace_matrix_, old_dim * old_dim * sizeof(real_t));
+        for (int j = old_dim - 1; j >= 0; j--)
+            for (int i = old_dim - 1; i >= 0; i--)
+                d_subspace_matrix_[i + j * subspace_dim_] = old_H[i + j * old_dim];
+
+        Map<MatrixXd> V_all(d_subspace_vectors_, dim_, subspace_dim_);
+        Map<MatrixXd> S_all(d_sigma_vectors_, dim_, subspace_dim_);
+
+        // Step 2: H[:, old_dim:] = V_all^T * Σ_new
+        Map<MatrixXd> S_new(d_sigma_vectors_ + (size_t)old_dim * dim_, dim_, new_cols);
+        Map<MatrixXd> H_right(d_subspace_matrix_ + (size_t)old_dim * subspace_dim_, subspace_dim_, new_cols);
+        H_right.noalias() = V_all.transpose() * S_new;
+
+        // Step 3: H[old_dim:, :old_dim] = V_new^T * Σ_old
+        Map<MatrixXd> V_new(d_subspace_vectors_ + (size_t)old_dim * dim_, dim_, new_cols);
+        Map<MatrixXd> S_old(d_sigma_vectors_, dim_, old_dim);
+        for (int j = 0; j < old_dim; j++)
+            for (int i = 0; i < new_cols; i++) {
+                real_t val = 0.0;
+                for (int k = 0; k < dim_; k++)
+                    val += V_new(k, i) * S_old(k, j);
+                d_subspace_matrix_[(old_dim + i) + j * subspace_dim_] = val;
+            }
+
+        // Symmetrize if needed
+        if (config_.symmetric && subspace_dim_ > 1) {
+            Map<MatrixXd> H(d_subspace_matrix_, subspace_dim_, subspace_dim_);
+            H = (H + H.transpose().eval()) * 0.5;
+        }
+        return;
+    }
+
+    // GPU path
+    const real_t alpha = 1.0;
+    const real_t beta = 0.0;
+
+    // Step 1: Repack old H
+    std::vector<real_t> old_H(old_dim * old_dim);
+    q.memcpy(old_H.data(), d_subspace_matrix_, old_dim * old_dim * sizeof(real_t)).wait();
+    // Zero the new matrix area
+    q.memset(d_subspace_matrix_, 0, (size_t)subspace_dim_ * subspace_dim_ * sizeof(real_t));
+    // Copy old columns back with new stride
+    for (int j = 0; j < old_dim; j++)
+        q.memcpy(d_subspace_matrix_ + j * subspace_dim_,
+                   old_H.data() + j * old_dim,
+                   old_dim * sizeof(real_t)).wait();
+
+    // Step 2: H[:, old_dim:] = V_all^T * Σ_new
+    oneapi::mkl::blas::column_major::gemm(
+                q, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                subspace_dim_, new_cols, dim_,
+                alpha,
+                d_subspace_vectors_, dim_,
+                d_sigma_vectors_ + (size_t)old_dim * dim_, dim_,
+                beta,
+                d_subspace_matrix_ + (size_t)old_dim * subspace_dim_, subspace_dim_);
+    q.wait_and_throw();
+/*
++    cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
++                subspace_dim_, new_cols, dim_,
++                &alpha,
++                d_subspace_vectors_, dim_,
++                d_sigma_vectors_ + (size_t)old_dim * dim_, dim_,
++                &beta,
++                d_subspace_matrix_ + (size_t)old_dim * subspace_dim_, subspace_dim_);
+*/
+
+    // Step 3: H[old_dim:, :old_dim] = V_new^T * Σ_old
+    // Write into rows [old_dim..subspace_dim_) of columns [0..old_dim)
+    // Use a temp buffer since lda of the destination is subspace_dim_
+    real_t* d_temp = tracked_syclMalloc<real_t>((size_t)new_cols * old_dim,q);
+    oneapi::mkl::blas::column_major::gemm(
+                q, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                new_cols, old_dim, dim_,
+                alpha,
+                d_subspace_vectors_ + (size_t)old_dim * dim_, dim_,
+                d_sigma_vectors_, dim_,
+                beta,
+                d_temp, new_cols);
+    q.wait_and_throw();
+/*
+    cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                new_cols, old_dim, dim_,
+                &alpha,
+                d_subspace_vectors_ + (size_t)old_dim * dim_, dim_,
+                d_sigma_vectors_, dim_,
+                &beta,
+                d_temp, new_cols);
+*/
+    // Copy rows into H
+    for (int j = 0; j < old_dim; j++)
+        q.memcpy(d_subspace_matrix_ + old_dim + j * subspace_dim_,
+                   d_temp + j * new_cols,
+                   new_cols * sizeof(real_t)).wait();
+    tracked_syclFree(d_temp);
+
+    // Symmetrize if needed
+    if (config_.symmetric && subspace_dim_ > 1) {
+        sycl::range<2> local(16, 16);
+        sycl::range<2> global( ((subspace_dim_ + 15) / 16) * 16, ((subspace_dim_ + 15) / 16) * 16);
+auto* d_subspace_matrix = d_subspace_matrix_;
+int subspace_dim = subspace_dim_;
+        q.parallel_for(sycl::nd_range<2>(global, local), [=](sycl::nd_item<2> item) {
+        symmetrize_matrix_kernel(item, d_subspace_matrix, subspace_dim); });
+        q.wait_and_throw();
+    }
+}
+
+void DavidsonSolver::build_subspace_matrix() try {
+    using Eigen::Map;
+    using Eigen::MatrixXd;
+    sycl::queue& q = queue_;
+
+    if (!gpu::gpu_available()) {
+        // CPU implementation using Eigen
+        // V and Sigma are column-major: dim_ × subspace_dim_
+        Map<MatrixXd> V(d_subspace_vectors_, dim_, subspace_dim_);
+        Map<MatrixXd> S(d_sigma_vectors_, dim_, subspace_dim_);
+        Map<MatrixXd> H(d_subspace_matrix_, subspace_dim_, subspace_dim_);
+
+        // H = V^T * Sigma
+        H.noalias() = V.transpose() * S;
+
+        // Symmetrize H = (H + H^T) / 2
+        if (config_.symmetric && subspace_dim_ > 1) {
+            H = (H + H.transpose().eval()) * 0.5;
+        }
+        return;
+    }
+
+    // GPU implementation
+
 
     // Compute H = V^T * Σ using DGEMM (single cuBLAS call)
     // V: dim_ × subspace_dim_ stored column-major with lda = dim_
@@ -602,6 +850,39 @@ void DavidsonSolver::solve_subspace_eigenproblem() {
 
 void DavidsonSolver::compute_ritz_vectors_and_residuals() {
     sycl::queue& q = queue_;
+    using Eigen::Map;
+    using Eigen::VectorXd;
+    using Eigen::MatrixXd;
+
+    if (!gpu::gpu_available()) {
+        // CPU implementation using Eigen
+        // Subspace vectors: column-major dim_ × subspace_dim_
+        Map<MatrixXd> V(d_subspace_vectors_, dim_, subspace_dim_);
+        Map<MatrixXd> Sigma(d_sigma_vectors_, dim_, subspace_dim_);
+
+        for (int i = 0; i < config_.num_eigenvalues; ++i) {
+            // Eigenvector i: starts at index i, stride = subspace_dim_ (column i in col-major layout)
+            Map<VectorXd, 0, Eigen::InnerStride<>> ci(&d_subspace_eigenvectors_[i], subspace_dim_,
+                             Eigen::InnerStride<>(subspace_dim_));
+
+            // Ritz vector: ψ_i = V * c_i
+            Map<VectorXd> psi(&d_eigenvectors_[static_cast<size_t>(i) * dim_], dim_);
+            psi.noalias() = V * ci;
+
+            // Hψ_i = Sigma * c_i
+            Map<VectorXd> res(&d_residuals_[static_cast<size_t>(i) * dim_], dim_);
+            res.noalias() = Sigma * ci;
+
+            // Residual: r_i = Hψ_i - λ_i * ψ_i
+            res -= h_eigenvalues_[i] * psi;
+
+            // Residual norm
+            residual_norms_[i] = res.norm();
+        }
+        return;
+    }
+
+    // GPU implementation
     using namespace oneapi::mkl::blas::column_major;
 
     for (int i = 0; i < config_.num_eigenvalues; ++i) {
@@ -666,6 +947,64 @@ bool DavidsonSolver::check_convergence() {
 
 void DavidsonSolver::add_correction_vectors() {
     sycl::queue& q = queue_;
+    using Eigen::Map;
+    using Eigen::VectorXd;
+
+    if (!gpu::gpu_available()) {
+        // CPU implementation using Eigen
+        const real_t* diagonal = linear_op_.get_diagonal_device();
+        int num_new_vectors = 0;
+
+        for (int i = 0; i < config_.num_eigenvalues; ++i) {
+            if (config_.min_eigenvalue > 0.0 && h_eigenvalues_[i] < config_.min_eigenvalue) {
+                continue;
+            }
+            if (residual_norms_[i] > config_.convergence_threshold) {
+                if (subspace_dim_ + num_new_vectors >= config_.max_subspace_size) {
+                    break;
+                }
+
+                real_t* correction = &d_subspace_vectors_[static_cast<size_t>(subspace_dim_ + num_new_vectors) * dim_];
+                const real_t* residual = &d_residuals_[static_cast<size_t>(i) * dim_];
+
+                if (config_.use_preconditioner && diagonal != nullptr) {
+                    // Davidson-Jacobi correction: δ[j] = -r[j] / (H_jj - θ_i)
+                    real_t eigenvalue = h_eigenvalues_[i];
+                    for (int j = 0; j < dim_; ++j) {
+                        real_t denom = diagonal[j] - eigenvalue;
+                        correction[j] = (std::fabs(denom) > 1e-12) ? -residual[j] / denom : 0.0;
+                    }
+                } else if (config_.use_preconditioner) {
+                    linear_op_.apply_preconditioner(residual, correction);
+                } else {
+                    q.memcpy(correction, residual, dim_ * sizeof(real_t)).wait();
+                }
+
+                // Normalize correction vector
+                Map<VectorXd> corr_vec(correction, dim_);
+                real_t norm = corr_vec.norm();
+
+                if (norm > 1e-12) {
+                    corr_vec *= 1.0 / norm;
+                    num_new_vectors++;
+                }
+            }
+        }
+
+        if (num_new_vectors > 0) {
+            orthogonalize_vectors(subspace_dim_, num_new_vectors);
+            subspace_dim_ += num_new_vectors;
+
+            if (config_.verbose > 2) {
+                std::cout << "Added " << num_new_vectors
+                         << " correction vectors (subspace dim: "
+                         << subspace_dim_ << ")" << std::endl;
+            }
+        }
+        return;
+    }
+
+    // GPU implementation
     using namespace oneapi::mkl::blas::column_major;
     const real_t* d_diagonal = linear_op_.get_diagonal_device();
     int num_new_vectors = 0;
@@ -743,6 +1082,10 @@ auto h_eigenvalue = h_eigenvalues_[i];
 
 void DavidsonSolver::restart_subspace() {
     sycl::queue& q = queue_;
+    using Eigen::Map;
+    using Eigen::VectorXd;
+    using Eigen::MatrixXd;
+
     // Keep only the num_eigenvalues Ritz vectors with lowest eigenvalues
     // Copy current Ritz vectors to beginning of subspace
     for (int i = 0; i < config_.num_eigenvalues; ++i) {
@@ -753,6 +1096,37 @@ void DavidsonSolver::restart_subspace() {
     // This preserves more spectral information across restarts
 //    cublasHandle_t handle = gansu::gpu::GPUHandle::cublas();
     int num_keep = std::min(2 * config_.num_eigenvalues, subspace_dim_);
+
+    if (!gpu::gpu_available()) {
+        // CPU implementation using Eigen
+        real_t* temp = tracked_syclMalloc<real_t>(static_cast<size_t>(dim_) * num_keep, q);
+
+        // Copy already-computed Ritz vectors for the first num_eigenvalues
+        int n_from_eigvecs = std::min(config_.num_eigenvalues, num_keep);
+        q.memcpy(temp, d_eigenvectors_,
+                   static_cast<size_t>(dim_) * n_from_eigvecs * sizeof(real_t)).wait();
+
+        // Compute additional Ritz vectors using Eigen
+        Map<MatrixXd> V(d_subspace_vectors_, dim_, subspace_dim_);
+        for (int i = n_from_eigvecs; i < num_keep; ++i) {
+            // Eigenvector i: starts at index i, stride = subspace_dim_
+            Map<VectorXd, 0, Eigen::InnerStride<>> ci(&d_subspace_eigenvectors_[i], subspace_dim_,
+                             Eigen::InnerStride<>(subspace_dim_));
+            Map<VectorXd> out(&temp[static_cast<size_t>(i) * dim_], dim_);
+            out.noalias() = V * ci;
+        }
+
+        // Copy back to subspace
+        q.memcpy(d_subspace_vectors_, temp,
+                   static_cast<size_t>(dim_) * num_keep * sizeof(real_t)).wait();
+        tracked_syclFree(temp);
+
+        subspace_dim_ = num_keep;
+        return;
+    }
+
+    // GPU implementation
+//    cublasHandle_t handle = gansu::gpu::GPUHandle::cublas();
 
     // Allocate temporary buffer
     real_t* d_temp = tracked_syclMalloc<real_t>(static_cast<size_t>(dim_) * num_keep, q);

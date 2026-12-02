@@ -74,6 +74,17 @@ static void generate_combinations(int n, int k, std::vector<uint64_t>& result) {
 }
 
 // ========================================================================
+//  Portable bit intrinsics (work on both host and device)
+// ========================================================================
+static inline int portable_popcll(uint64_t x) {
+    return sycl::popcount(x);
+}
+
+static inline int portable_ffsll(uint64_t x) {
+    return x ? sycl::ctz(x) + 1 : 0;
+}
+
+// ========================================================================
 //  Device utility functions
 // ========================================================================
 
@@ -87,7 +98,7 @@ inline real_t compute_phase(uint64_t str, int p, int q) {
     int hi = sycl::max(p, q);
     // Mask for bits strictly between lo and hi
     uint64_t mask = ((1ULL << hi) - 1) & ~((1ULL << (lo + 1)) - 1);
-    int n_between = sycl::popcount(str & mask);
+    int n_between = portable_popcll(str & mask);
     return (n_between % 2 == 0) ? 1.0 : -1.0;
 }
 
@@ -106,15 +117,8 @@ inline void find_single_excitation(uint64_t str1, uint64_t str2,
     uint64_t diff = str1 ^ str2;
     uint64_t removed = diff & str1;
     uint64_t added   = diff & str2;
-
-    p = -1;
-    q = -1;
-
-    // 0〜63 のビットを走査（M が小さいなら M までで OK）
-    for (int i = 0; i < 64; ++i) {
-        if (removed & (1ULL << i)) p = i;
-        if (added   & (1ULL << i)) q = i;
-    }
+    p = portable_ffsll(removed) - 1;  // 0-indexed position of removed orbital
+    q = portable_ffsll(added)   - 1;  // 0-indexed position of added orbital
 }
 
 /**
@@ -127,23 +131,13 @@ inline void find_double_excitation(uint64_t str1, uint64_t str2,
     uint64_t removed = diff & str1;
     uint64_t added   = diff & str2;
 
-    p1 = p2 = q1 = q2 = -1;
-
-    // removed の 2 ビットを p1, p2 に
-    for (int i = 0; i < 64; ++i) {
-        if (removed & (1ULL << i)) {
-            if (p1 == -1) p1 = i;
-            else          p2 = i;
-        }
-    }
-
-    // added の 2 ビットを q1, q2 に
-    for (int i = 0; i < 64; ++i) {
-        if (added & (1ULL << i)) {
-            if (q1 == -1) q1 = i;
-            else          q2 = i;
-        }
-    }
+    p1 = portable_ffsll(removed) - 1;
+    removed &= removed - 1;  // clear lowest bit
+    p2 = portable_ffsll(removed) - 1;
+ 
+    q1 = portable_ffsll(added) - 1;
+    added &= added - 1;
+    q2 = portable_ffsll(added) - 1;
 }
 
 /**
@@ -151,39 +145,31 @@ inline void find_double_excitation(uint64_t str1, uint64_t str2,
  *
  * The phase is the product of individual annihilation/creation phases.
  */
-inline real_t compute_double_phase(uint64_t str, int p1, int p2,
-                                   int q1, int q2)
+inline real_t compute_double_phase(uint64_t str, int p1, int p2, int q1, int q2)
 {
-    real_t phase = 1.0;
+    // Phase for annihilating p1 from str
+    real_t phase = compute_phase(str, p1, 0);
+    // Count occupied orbitals below p1
+    uint64_t mask_p1 = (1ULL << p1) - 1;
+    int n_below_p1 = portable_popcll(str & mask_p1);
+    phase = (n_below_p1 % 2 == 0) ? 1.0 : -1.0;
 
-    // ---- remove p1 ----
-    int n_below_p1 = 0;
-    for (int i = 0; i < p1; ++i)
-        if (str & (1ULL << i)) n_below_p1++;
-    phase *= (n_below_p1 % 2 == 0) ? 1.0 : -1.0;
-
+    // After removing p1
     uint64_t str2 = str & ~(1ULL << p1);
-
-    // ---- remove p2 ----
-    int n_below_p2 = 0;
-    for (int i = 0; i < p2; ++i)
-        if (str2 & (1ULL << i)) n_below_p2++;
+    uint64_t mask_p2 = (1ULL << p2) - 1;
+    int n_below_p2 = portable_popcll(str2 & mask_p2);
     phase *= (n_below_p2 % 2 == 0) ? 1.0 : -1.0;
 
+    // After removing p2
     uint64_t str3 = str2 & ~(1ULL << p2);
-
-    // ---- add q1 ----
-    int n_below_q1 = 0;
-    for (int i = 0; i < q1; ++i)
-        if (str3 & (1ULL << i)) n_below_q1++;
+    uint64_t mask_q1 = (1ULL << q1) - 1;
+    int n_below_q1 = portable_popcll(str3 & mask_q1);
     phase *= (n_below_q1 % 2 == 0) ? 1.0 : -1.0;
 
+    // After adding q1
     uint64_t str4 = str3 | (1ULL << q1);
-
-    // ---- add q2 ----
-    int n_below_q2 = 0;
-    for (int i = 0; i < q2; ++i)
-        if (str4 & (1ULL << i)) n_below_q2++;
+    uint64_t mask_q2 = (1ULL << q2) - 1;
+    int n_below_q2 = portable_popcll(str4 & mask_q2);
     phase *= (n_below_q2 % 2 == 0) ? 1.0 : -1.0;
 
     return phase;
@@ -194,23 +180,15 @@ inline real_t compute_double_phase(uint64_t str, int p1, int p2,
  *
  * Phase = (-1)^(number of occupied orbitals that must be anticommuted past)
  */
-//Ikei DEBUG
 inline real_t compute_single_phase(uint64_t str, int p, int q) {
-    // count bits below p
-    int n_below_p = 0;
-    for (int i = 0; i < p; ++i) {
-        if (str & (1ULL << i)) n_below_p++;
-    }
+    // Annihilate p, then create q
+    uint64_t mask_p = (1ULL << p) - 1;
+    int n_below_p = portable_popcll(str & mask_p);
     real_t phase = (n_below_p % 2 == 0) ? 1.0 : -1.0;
 
-    // remove p
     uint64_t str2 = str & ~(1ULL << p);
-
-    // count bits below q
-    int n_below_q = 0;
-    for (int i = 0; i < q; ++i) {
-        if (str2 & (1ULL << i)) n_below_q++;
-    }
+    uint64_t mask_q = (1ULL << q) - 1;
+    int n_below_q = portable_popcll(str2 & mask_q);
     phase *= (n_below_q % 2 == 0) ? 1.0 : -1.0;
 
     return phase;
@@ -324,12 +302,12 @@ void fci_sigma_kernel(sycl::nd_item<1> item,
     // Loop over all determinants J
     for (int ia_J = 0; ia_J < num_alpha_det; ++ia_J) {
         uint64_t alpha_J = d_alpha_strings[ia_J];
-        int exc_alpha = sycl::popcount(alpha_I ^ alpha_J) / 2;
+        int exc_alpha = portable_popcll(alpha_I ^ alpha_J) / 2;
         if (exc_alpha > 2) continue;
 
         for (int ib_J = 0; ib_J < num_beta_det; ++ib_J) {
             uint64_t beta_J = d_beta_strings[ib_J];
-            int exc_beta = sycl::popcount(beta_I ^ beta_J) / 2;
+            int exc_beta = portable_popcll(beta_I ^ beta_J) / 2;
 
             int total_exc = exc_alpha + exc_beta;
             if (total_exc > 2) continue;
@@ -526,9 +504,39 @@ void FCIHamiltonianOperator::generate_determinants() {
         .wait();
 }
 
+// CPU host-side helpers for FCI
+static inline real_t h1_mo_host(const real_t* h1, int M, int p, int q) { return h1[(size_t)p * M + q]; }
+static inline real_t eri_mo_host(const real_t* eri, int M, int p, int q, int r, int s) { return eri[((size_t(p)*M+q)*M+r)*M+s]; }
+static inline int popcnt64(uint64_t x) { int c = 0; while(x) { x &= x-1; c++; } return c; }
+
 void FCIHamiltonianOperator::compute_diagonal() {
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     d_diagonal_ = tracked_syclMalloc<real_t>(num_det_, q_ct1);
+
+    if (!gpu::gpu_available()) {
+        const int M = num_orbitals_;
+        #pragma omp parallel for
+        for (int idx = 0; idx < num_det_; idx++) {
+            int ia = idx / num_beta_det_, ib = idx % num_beta_det_;
+            uint64_t alpha = d_alpha_strings_[ia], beta = d_beta_strings_[ib];
+            real_t diag = 0.0;
+            for (int p = 0; p < M; p++) {
+                if (alpha & (1ULL<<p)) diag += h1_mo_host(d_h1_mo_, M, p, p);
+                if (beta  & (1ULL<<p)) diag += h1_mo_host(d_h1_mo_, M, p, p);
+            }
+            for (int p = 0; p < M; p++) { if (!(alpha&(1ULL<<p))) continue;
+                for (int q = p+1; q < M; q++) { if (!(alpha&(1ULL<<q))) continue;
+                    diag += eri_mo_host(d_eri_mo_,M,p,p,q,q) - eri_mo_host(d_eri_mo_,M,p,q,q,p); }}
+            for (int p = 0; p < M; p++) { if (!(beta&(1ULL<<p))) continue;
+                for (int q = p+1; q < M; q++) { if (!(beta&(1ULL<<q))) continue;
+                    diag += eri_mo_host(d_eri_mo_,M,p,p,q,q) - eri_mo_host(d_eri_mo_,M,p,q,q,p); }}
+            for (int p = 0; p < M; p++) { if (!(alpha&(1ULL<<p))) continue;
+                for (int q = 0; q < M; q++) { if (!(beta&(1ULL<<q))) continue;
+                    diag += eri_mo_host(d_eri_mo_,M,p,p,q,q); }}
+            d_diagonal_[idx] = diag;
+        }
+        return;
+    }
 
     size_t maxWG = q_ct1.get_device().get_info<sycl::info::device::max_work_group_size>();
     size_t threads = 256;
@@ -561,6 +569,91 @@ void FCIHamiltonianOperator::compute_diagonal() {
 }
 
 void FCIHamiltonianOperator::apply(const real_t* d_input, real_t* d_output) const {
+    if (!gpu::gpu_available()) {
+        // CPU: mirrors fci_sigma_kernel exactly, using the same helper functions
+        const int M = num_orbitals_;
+        const real_t* d_h1 = d_h1_mo_;
+        const real_t* d_eri = d_eri_mo_;
+        #pragma omp parallel for
+        for (int idx_I = 0; idx_I < num_det_; idx_I++) {
+            int ia_I = idx_I / num_beta_det_, ib_I = idx_I % num_beta_det_;
+            uint64_t alpha_I = d_alpha_strings_[ia_I], beta_I = d_beta_strings_[ib_I];
+            real_t sigma_I = 0.0;
+            for (int ia_J = 0; ia_J < num_alpha_det_; ia_J++) {
+                uint64_t alpha_J = d_alpha_strings_[ia_J];
+                int exc_alpha = portable_popcll(alpha_I ^ alpha_J) / 2;
+                if (exc_alpha > 2) continue;
+                for (int ib_J = 0; ib_J < num_beta_det_; ib_J++) {
+                    uint64_t beta_J = d_beta_strings_[ib_J];
+                    int exc_beta = portable_popcll(beta_I ^ beta_J) / 2;
+                    int total_exc = exc_alpha + exc_beta;
+                    if (total_exc > 2) continue;
+                    int idx_J = ia_J * num_beta_det_ + ib_J;
+                    real_t C_J = d_input[idx_J];
+                    real_t H_IJ = 0.0;
+
+                    if (total_exc == 0) {
+                        for (int p = 0; p < M; ++p) {
+                            if (alpha_I & (1ULL << p)) H_IJ += h1_mo_host(d_h1, M, p, p);
+                            if (beta_I  & (1ULL << p)) H_IJ += h1_mo_host(d_h1, M, p, p);
+                        }
+                        for (int p = 0; p < M; ++p) { if (!(alpha_I & (1ULL<<p))) continue;
+                            for (int q = p+1; q < M; ++q) { if (!(alpha_I & (1ULL<<q))) continue;
+                                H_IJ += eri_mo_host(d_eri,M,p,p,q,q) - eri_mo_host(d_eri,M,p,q,q,p); }}
+                        for (int p = 0; p < M; ++p) { if (!(beta_I & (1ULL<<p))) continue;
+                            for (int q = p+1; q < M; ++q) { if (!(beta_I & (1ULL<<q))) continue;
+                                H_IJ += eri_mo_host(d_eri,M,p,p,q,q) - eri_mo_host(d_eri,M,p,q,q,p); }}
+                        for (int p = 0; p < M; ++p) { if (!(alpha_I & (1ULL<<p))) continue;
+                            for (int q = 0; q < M; ++q) { if (!(beta_I & (1ULL<<q))) continue;
+                                H_IJ += eri_mo_host(d_eri,M,p,p,q,q); }}
+
+                    } else if (exc_alpha == 1 && exc_beta == 0) {
+                        int p, q; find_single_excitation(alpha_I, alpha_J, p, q);
+                        real_t phase = compute_single_phase(alpha_I, p, q);
+                        H_IJ = h1_mo_host(d_h1, M, p, q);
+                        uint64_t common_alpha = alpha_I & alpha_J;
+                        for (int k = 0; k < M; ++k) {
+                            if (common_alpha & (1ULL<<k)) H_IJ += eri_mo_host(d_eri,M,p,q,k,k) - eri_mo_host(d_eri,M,p,k,k,q);
+                            if (beta_I & (1ULL<<k)) H_IJ += eri_mo_host(d_eri,M,p,q,k,k);
+                        }
+                        H_IJ *= phase;
+
+                    } else if (exc_alpha == 0 && exc_beta == 1) {
+                        int p, q; find_single_excitation(beta_I, beta_J, p, q);
+                        real_t phase = compute_single_phase(beta_I, p, q);
+                        H_IJ = h1_mo_host(d_h1, M, p, q);
+                        uint64_t common_beta = beta_I & beta_J;
+                        for (int k = 0; k < M; ++k) {
+                            if (common_beta & (1ULL<<k)) H_IJ += eri_mo_host(d_eri,M,p,q,k,k) - eri_mo_host(d_eri,M,p,k,k,q);
+                            if (alpha_I & (1ULL<<k)) H_IJ += eri_mo_host(d_eri,M,p,q,k,k);
+                        }
+                        H_IJ *= phase;
+
+                    } else if (exc_alpha == 2 && exc_beta == 0) {
+                        int p1,p2,q1,q2; find_double_excitation(alpha_I, alpha_J, p1,p2,q1,q2);
+                        real_t phase = compute_double_phase(alpha_I, p1,p2,q1,q2);
+                        H_IJ = phase * (eri_mo_host(d_eri,M,p1,q1,p2,q2) - eri_mo_host(d_eri,M,p1,q2,p2,q1));
+
+                    } else if (exc_alpha == 0 && exc_beta == 2) {
+                        int p1,p2,q1,q2; find_double_excitation(beta_I, beta_J, p1,p2,q1,q2);
+                        real_t phase = compute_double_phase(beta_I, p1,p2,q1,q2);
+                        H_IJ = phase * (eri_mo_host(d_eri,M,p1,q1,p2,q2) - eri_mo_host(d_eri,M,p1,q2,p2,q1));
+
+                    } else if (exc_alpha == 1 && exc_beta == 1) {
+                        int pa,qa; find_single_excitation(alpha_I, alpha_J, pa, qa);
+                        int pb,qb; find_single_excitation(beta_I, beta_J, pb, qb);
+                        real_t phase_a = compute_single_phase(alpha_I, pa, qa);
+                        real_t phase_b = compute_single_phase(beta_I, pb, qb);
+                        H_IJ = phase_a * phase_b * eri_mo_host(d_eri,M,pa,qa,pb,qb);
+                    }
+                    sigma_I += H_IJ * C_J;
+                }
+            }
+            d_output[idx_I] = sigma_I;
+        }
+        return;
+    }
+
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     size_t maxWG = q_ct1.get_device().get_info<sycl::info::device::max_work_group_size>();
     size_t threads = 128;
@@ -590,6 +683,13 @@ void FCIHamiltonianOperator::apply(const real_t* d_input, real_t* d_output) cons
 }
 
 void FCIHamiltonianOperator::apply_preconditioner(const real_t* d_input, real_t* d_output) const {
+    if (!gpu::gpu_available()) {
+        for (int i = 0; i < num_det_; i++) {
+            real_t denom = d_diagonal_[i];
+            d_output[i] = (std::abs(denom) > 1e-12) ? d_input[i] / denom : 0.0;
+        }
+        return;
+    }
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     size_t maxWG = q_ct1.get_device().get_info<sycl::info::device::max_work_group_size>();
     size_t threads = 256;
@@ -709,6 +809,12 @@ static real_t compute_fci_energy_impl(RHF& rhf, const real_t* d_eri_ao, real_t* 
 }
 
 real_t ERI_Stored_RHF::compute_fci_energy() {
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+        real_t result = compute_fci_energy_impl(rhf_, nullptr, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
     return compute_fci_energy_impl(rhf_, eri_matrix_.device_ptr());
 }
 

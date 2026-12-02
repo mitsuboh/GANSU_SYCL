@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -10,7 +11,7 @@
 
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
+//#include <dpct/dpct.hpp>
 #include "rys_int2c2e.hpp"
 #include "rys_quadrature.hpp"
 #include "int2c2e.hpp"     // addToResult_2center

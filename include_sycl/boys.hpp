@@ -23,8 +23,16 @@
 #ifndef BOYS_CUH
 #define BOYS_CUH
 
-#include <sycl/sycl.hpp>
 #include "parameters.h"
+
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
+#include <sycl/sycl.hpp>
+#endif
+
+#include <cmath>
+
 
 namespace gansu::gpu{
 

@@ -24,7 +24,7 @@ namespace gansu::gpu {
 inline size_t2 index1to2_one_electron(const size_t index, bool is_symmetric, size_t num_basis=0){
 //    assert(is_symmetric or num_basis > 0);
     if(is_symmetric){
-        const size_t x = (size_t)floor((sqrt((double)(8 * index + 1)) - 1.0) / 2.0);
+        const size_t x = (size_t)sycl::floor((sycl::sqrt((double)(8 * index + 1)) - 1.0) / 2.0);
         const size_t y = index - x * (x + 1) / 2;
         return {x, y};
     }else{
@@ -37,7 +37,7 @@ inline size_t2 index1to2_one_electron(const size_t index, bool is_symmetric, siz
 inline size_t2 index1to2(const size_t index, bool is_symmetric, size_t num_basis=0){
 //    assert(is_symmetric or num_basis > 0);
     if(is_symmetric){
-        const size_t r2 = (size_t)floor((sqrt((double)(8 * index + 1)) - 1.0) / 2.0);
+        const size_t r2 = (size_t)sycl::floor((sycl::sqrt((double)(8 * index + 1)) - 1.0) / 2.0);
         const size_t r1 = index - r2 * (r2 + 1) / 2;
         return {r1, r2};
     }else{

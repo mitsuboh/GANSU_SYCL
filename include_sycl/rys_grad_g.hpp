@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -18,7 +19,7 @@
 namespace gansu::gpu {
 
 // Rys quadrature ERI gradient kernel (RHF)
-void Rys_compute_gradients_two_electron(
+void Rys_compute_gradients_two_electron(const sycl::nd_item<1>& item,
     double *g_gradients, const real_t *g_density_matrix,
     const PrimitiveShell *g_shell, const real_t *g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
@@ -34,7 +35,7 @@ void Rys_compute_gradients_two_electron_wrapper(
     const size_t num_threads, const int num_basis, const double *g_boys_grid);
 
 // Rys quadrature ERI gradient kernel (RHF + non-separable 2-PDM correction).
-void Rys_compute_gradients_two_electron_2pdm(
+void Rys_compute_gradients_two_electron_2pdm(const sycl::nd_item<1>& item,
     double *g_gradients, const real_t *g_density_matrix,
     const PrimitiveShell *g_shell, const real_t *g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,

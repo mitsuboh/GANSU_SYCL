@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -57,7 +58,8 @@ void cis_build_A_matrix_kernel(sycl::nd_item<1> item,
     const real_t* __restrict__ d_orbital_energies,
     real_t* __restrict__ d_A_matrix,
     int nocc, int nvir, int nao,
-    bool is_triplet)
+    bool is_triplet,
+    int occ_offset, int vir_start)
 {
     const size_t idx = item.get_global_linear_id();
     int dim = nocc * nvir;
@@ -72,13 +74,16 @@ void cis_build_A_matrix_kernel(sycl::nd_item<1> item,
     int j = jb / nvir;
     int b_rel = jb % nvir;
 
-    int a_abs = a_rel + nocc;
-    int b_abs = b_rel + nocc;
+    // Apply frozen core offsets for MO-ERI and orbital energy indexing
+    int i_abs = occ_offset + i;
+    int j_abs = occ_offset + j;
+    int a_abs = vir_start + a_rel;
+    int b_abs = vir_start + b_rel;
 
     size_t nao2 = (size_t)nao * nao;
 
     // (ij|ab) = eri_mo[(i*nao + j)*nao*nao + a_abs*nao + b_abs]
-    real_t ij_ab = d_eri_mo[((size_t)i * nao + j) * nao2 + (size_t)a_abs * nao + b_abs];
+    real_t ij_ab = d_eri_mo[((size_t)i_abs * nao + j_abs) * nao2 + (size_t)a_abs * nao + b_abs];
 
     real_t val;
     if (is_triplet) {
@@ -86,13 +91,13 @@ void cis_build_A_matrix_kernel(sycl::nd_item<1> item,
         val = -ij_ab;
     } else {
         // Singlet: 2*(ia|jb) - (ij|ab)
-        real_t ia_jb = d_eri_mo[((size_t)i * nao + a_abs) * nao2 + (size_t)j * nao + b_abs];
+        real_t ia_jb = d_eri_mo[((size_t)i_abs * nao + a_abs) * nao2 + (size_t)j_abs * nao + b_abs];
         val = 2.0 * ia_jb - ij_ab;
     }
 
     // Diagonal contribution
     if (i == j && a_rel == b_rel) {
-        val += d_orbital_energies[a_abs] - d_orbital_energies[i];
+        val += d_orbital_energies[a_abs] - d_orbital_energies[i_abs];
     }
 
     d_A_matrix[idx] = val;
@@ -134,9 +139,12 @@ CISOperator::CISOperator(
     const real_t* d_eri_mo,
     const real_t* d_orbital_energies,
     int nocc, int nvir, int nao,
-    bool is_triplet)
+    bool is_triplet,
+    int occ_offset, int vir_start)
     : nocc_(nocc), nvir_(nvir), nao_(nao),
       dim_(nocc * nvir),
+      occ_offset_(occ_offset),
+      vir_start_(vir_start < 0 ? occ_offset + nocc : vir_start),
       is_triplet_(is_triplet),
       d_A_matrix_(nullptr),
       d_diagonal_(nullptr)
@@ -165,23 +173,25 @@ void CISOperator::build_A_matrix(const real_t* d_eri_mo, const real_t* d_orbital
         for (int ia = 0; ia < dim_; ia++) {
             int i = ia / nvir_;
             int a_rel = ia % nvir_;
-            int a_abs = a_rel + nocc_;
+            int i_abs = occ_offset_ + i;
+            int a_abs = vir_start_ + a_rel;
             for (int jb = 0; jb < dim_; jb++) {
                 int j = jb / nvir_;
                 int b_rel = jb % nvir_;
-                int b_abs = b_rel + nocc_;
+                int j_abs = occ_offset_ + j;
+                int b_abs = vir_start_ + b_rel;
                 size_t idx = (size_t)ia * dim_ + jb;
 
-                real_t ij_ab = eri[((size_t)i * nao_ + j) * nao2 + (size_t)a_abs * nao_ + b_abs];
+                real_t ij_ab = eri[((size_t)i_abs * nao_ + j_abs) * nao2 + (size_t)a_abs * nao_ + b_abs];
                 real_t val;
                 if (is_triplet_) {
                     val = -ij_ab;
                 } else {
-                    real_t ia_jb = eri[((size_t)i * nao_ + a_abs) * nao2 + (size_t)j * nao_ + b_abs];
+                    real_t ia_jb = eri[((size_t)i_abs * nao_ + a_abs) * nao2 + (size_t)j_abs * nao_ + b_abs];
                     val = 2.0 * ia_jb - ij_ab;
                 }
                 if (i == j && a_rel == b_rel) {
-                    val += eps[a_abs] - eps[i];
+                    val += eps[a_abs] - eps[i_abs];
                 }
                 d_A_matrix_[idx] = val;
             }
@@ -202,6 +212,8 @@ void CISOperator::build_A_matrix(const real_t* d_eri_mo, const real_t* d_orbital
         auto nvir__ct4 = nvir_;
         auto nao__ct5 = nao_;
         auto is_triplet__ct6 = is_triplet_;
+        auto occ_offset_ct7 = occ_offset_;
+        auto vir_start_ct8 = vir_start_;
 
         cgh.parallel_for(
             sycl::nd_range<1>(blocks * threads, threads),
@@ -209,7 +221,7 @@ void CISOperator::build_A_matrix(const real_t* d_eri_mo, const real_t* d_orbital
                 cis_build_A_matrix_kernel(item, 
                     d_eri_mo, d_orbital_energies, d_A_matrix__ct2,
                     nocc__ct3, nvir__ct4, nao__ct5,
-                    is_triplet__ct6);
+                    is_triplet__ct6,occ_offset_ct7, vir_start_ct8);
             });
     });
     workq.wait_and_throw();

@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -325,6 +326,7 @@ private:
      * @note Matrix is symmetric, but both triangles are filled for cuSOLVER
      */
     void build_subspace_matrix();
+    void build_subspace_matrix_incremental(int old_dim);
 
     /**
      * @brief Solve dense eigenvalue problem in subspace

@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -114,7 +115,7 @@ eom_mp2_extract_eri_ooov_kernel(sycl::nd_item<1> item, const real_t *__restrict_
 
 SYCL_EXTERNAL void
 eom_mp2_extract_eri_oooo_kernel(sycl::nd_item<1> item, const real_t *__restrict__ d_eri_mo,
-                                real_t *__restrict__ d_out, int nocc, int nao) {
+                                real_t *__restrict__ d_out, int nocc, int nao, int O = 0) {
     int idx = item.get_global_linear_id();
     if (idx >= nocc * nocc * nocc * nocc) return;
     int i = idx / (nocc * nocc * nocc);
@@ -124,13 +125,14 @@ eom_mp2_extract_eri_oooo_kernel(sycl::nd_item<1> item, const real_t *__restrict_
     int k = rem / nocc;
     int l = rem % nocc;
     size_t nao2 = (size_t)nao * nao;
-    d_out[idx] = d_eri_mo[((size_t)i * nao + j) * nao2 + (size_t)k * nao + l];
+    d_out[idx] = d_eri_mo[((size_t)(O+i) * nao + O+j) * nao2 + (size_t)(O+k) * nao + O+l];
 }
 
 SYCL_EXTERNAL void
 eom_mp2_extract_eri_vvvv_kernel(sycl::nd_item<1> item, const real_t *__restrict__ d_eri_mo,
                                 real_t *__restrict__ d_out, int nocc, int nvir,
-                                int nao) {
+                                int nao, int O = 0, int V = -1) {
+    if (V < 0) V = O + nocc;
     int idx = item.get_global_linear_id();
     if (idx >= nvir * nvir * nvir * nvir) return;
     int a = idx / (nvir * nvir * nvir);
@@ -140,13 +142,14 @@ eom_mp2_extract_eri_vvvv_kernel(sycl::nd_item<1> item, const real_t *__restrict_
     int c = rem / nvir;
     int d = rem % nvir;
     size_t nao2 = (size_t)nao * nao;
-    d_out[idx] = d_eri_mo[((size_t)(a+nocc)*nao + b+nocc)*nao2 + (size_t)(c+nocc)*nao + d+nocc];
+    d_out[idx] = d_eri_mo[((size_t)(V+a)*nao + V+b)*nao2 + (size_t)(V+c)*nao + V+d];
 }
 
 SYCL_EXTERNAL void
 eom_mp2_extract_eri_oovv_kernel(sycl::nd_item<1> item, const real_t *__restrict__ d_eri_mo,
                                 real_t *__restrict__ d_out, int nocc, int nvir,
-                                int nao) {
+                                int nao, int O = 0, int V = -1) {
+    if (V < 0) V = O + nocc;
     int idx = item.get_global_linear_id();
     if (idx >= nocc * nocc * nvir * nvir) return;
     int i = idx / (nocc * nvir * nvir);
@@ -156,7 +159,7 @@ eom_mp2_extract_eri_oovv_kernel(sycl::nd_item<1> item, const real_t *__restrict_
     int a = rem / nvir;
     int b = rem % nvir;
     size_t nao2 = (size_t)nao * nao;
-    d_out[idx] = d_eri_mo[((size_t)i*nao + j)*nao2 + (size_t)(a+nocc)*nao + b+nocc];
+    d_out[idx] = d_eri_mo[((size_t)(O+i)*nao + O+j)*nao2 + (size_t)(V+a)*nao + V+b];
 }
 
 SYCL_EXTERNAL void
@@ -791,7 +794,7 @@ void EOMMP2Operator::extract_eri_blocks(const real_t* d_eri_mo) {
                 sycl::nd_range<1>(blocks * threads, threads),
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_oooo_kernel(item, d_eri_mo, d_eri_oooo__ct1,
-                                                    nocc__ct2, nao__ct3);
+                                                    nocc__ct2, nao__ct3, 0);
                 });
         });
 
@@ -807,7 +810,7 @@ void EOMMP2Operator::extract_eri_blocks(const real_t* d_eri_mo) {
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_vvvv_kernel(item, d_eri_mo, d_eri_vvvv__ct1,
                                                     nocc__ct2, nvir__ct3,
-                                                    nao__ct4);
+                                                    nao__ct4, 0, -1);
                 });
         });
 
@@ -823,7 +826,7 @@ void EOMMP2Operator::extract_eri_blocks(const real_t* d_eri_mo) {
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_oovv_kernel(item, d_eri_mo, d_eri_oovv__ct1,
                                                     nocc__ct2, nvir__ct3,
-                                                    nao__ct4);
+                                                    nao__ct4, 0, -1);
                 });
         });
 

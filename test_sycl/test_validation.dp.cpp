@@ -211,6 +211,8 @@ static GansuResult run_gansu(const std::string& xyz,
     }
     std::cout << std::endl;
 
+    gansu::gpu::GPUHandle::flush();
+
     return result;
 }
 

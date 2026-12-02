@@ -16,7 +16,13 @@
 #pragma once
 #include <oneapi/dpl/execution>
 #include <oneapi/dpl/algorithm>
+
+#ifdef GANSU_CPU_ONLY
+#include "cuda_compat.hpp"
+#else
 #include <sycl/sycl.hpp>
+#endif
+
 #include <vector>
 #include<cmath>
 #include<string>

@@ -24,10 +24,12 @@
 #include "rys_eri_direct.hpp"
 #include "device_host_memory.hpp" // For tracked_gansu::tracked_syclMalloc/tracked_syclFree
 #include "gpu_kernels.hpp"
+#include "progress.hpp"
 #include "rys_eri.hpp"
 #include "rys_eri_mp2.hpp"
 
 #include "gradients.hpp"
+#include "rys_grad_g.hpp"
 #include "rys_hessian_g.hpp"
 
 #include <vector>    // std::vector
@@ -35,6 +37,7 @@
 #include <algorithm> // std::reverse, std::sort
 #include <numeric>   // std::iota
 #include <fstream>
+#include <sstream>
 #include <thread>
 #ifndef GANSU_CPU_ONLY
 #include <sycl/sycl.hpp>
@@ -140,6 +143,7 @@ int eigenDecomposition(const real_t *d_matrix, real_t *d_eigenvalues, real_t *d_
     if (!gpu_available()) {
 #endif
         // === Eigen CPU path ===
+        // Symmetric matrix: column-major and row-major are equivalent
         Eigen::Map<const Eigen::MatrixXd> A(d_matrix, size, size);
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(A);
         if (solver.info() != Eigen::Success) return -1;
@@ -147,9 +151,14 @@ int eigenDecomposition(const real_t *d_matrix, real_t *d_eigenvalues, real_t *d_
         // Copy eigenvalues
         Eigen::Map<Eigen::VectorXd>(d_eigenvalues, size) = solver.eigenvalues();
 
-        // Copy eigenvectors (transposed: eigenvector i in row i)
-        Eigen::Map<Eigen::MatrixXd> evecs(d_eigenvectors, size, size);
-        evecs = solver.eigenvectors().transpose();
+        // Store eigenvectors to match GPU convention:
+        // GPU: cuSOLVER stores eigenvectors in columns (col-major), then transposeInPlace
+        //   → result in row-major flat memory: d[i*N+j] = component i of eigenvector j
+        //   → i.e., eigenvector j is in COLUMN j (when read as row-major)
+        // To match: store V directly (not V^T) into RowMajor map
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<RowMajorMatrixXd> evecs(d_eigenvectors, size, size);
+        evecs = solver.eigenvectors(); // column j = eigenvector j (matches GPU after transpose)
 
         return 0;
 #ifndef GANSU_CPU_ONLY
@@ -230,6 +239,100 @@ int eigenDecomposition(const real_t *d_matrix, real_t *d_eigenvalues, real_t *d_
     }
 #endif // !GANSU_CPU_ONLY
 }
+
+sycl::event eigenDecomposition(sycl::queue& workq, const real_t *d_matrix, real_t *d_eigenvalues, real_t *d_eigenvectors, const int size, const std::vector<sycl::event>& deps)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === Eigen CPU path ===
+        // Symmetric matrix: column-major and row-major are equivalent
+        Eigen::Map<const Eigen::MatrixXd> A(d_matrix, size, size);
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(A);
+        if (solver.info() != Eigen::Success) return sycl::event{};
+
+        // Copy eigenvalues
+        Eigen::Map<Eigen::VectorXd>(d_eigenvalues, size) = solver.eigenvalues();
+
+        // Store eigenvectors to match GPU convention:
+        // GPU: cuSOLVER stores eigenvectors in columns (col-major), then transposeInPlace
+        //   → result in row-major flat memory: d[i*N+j] = component i of eigenvector j
+        //   → i.e., eigenvector j is in COLUMN j (when read as row-major)
+        // To match: store V directly (not V^T) into RowMajor map
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<RowMajorMatrixXd> evecs(d_eigenvectors, size, size);
+        evecs = solver.eigenvectors(); // column j = eigenvector j (matches GPU after transpose)
+
+        return sycl::event{};
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
+    try{
+        size_t matrix_elems = static_cast<size_t>(size) * size;
+
+        //-----------------------------------------
+        // scratchpad size
+        //-----------------------------------------
+        size_t scratch_size =
+            oneapi::mkl::lapack::syevd_scratchpad_size<real_t>(workq, oneapi::mkl::job::vec, oneapi::mkl::uplo::upper, size, size);
+
+        //-----------------------------------------
+        // device memory allocation
+        //-----------------------------------------
+        real_t* d_temp = nullptr;
+        real_t* d_workspace = nullptr;
+
+        d_temp = tracked_syclMalloc<real_t>(matrix_elems, workq);
+        d_workspace = tracked_syclMalloc<real_t>(scratch_size, workq);
+
+        //-----------------------------------------
+        // copy matrix (because syevd overwrites)
+        //-----------------------------------------
+        auto ev_copy = workq.memcpy(d_temp, d_matrix, matrix_elems * sizeof(real_t), deps);
+
+        //-----------------------------------------
+        // eigen decomposition
+        //-----------------------------------------
+        auto ev_eig = oneapi::mkl::lapack::syevd( workq, oneapi::mkl::job::vec, oneapi::mkl::uplo::upper, size,
+                d_temp, size, d_eigenvalues, d_workspace, scratch_size, {ev_copy});
+
+        //-----------------------------------------
+        // transpose column-major -> row-major
+        //-----------------------------------------
+//        auto ev_trans = oneapi::mkl::blas::row_major::omatcopy( workq, oneapi::mkl::transpose::trans, size, size,
+//                static_cast<real_t>(1.0), d_temp, size, d_eigenvectors, size, {ev_eig});
+        auto ev_trans = transposeMatrix(workq, d_temp, d_eigenvectors, size, {ev_eig});
+
+
+        //-----------------------------------------
+        // wait final event
+        //-----------------------------------------
+        ev_trans.wait_and_throw();
+
+        //-----------------------------------------
+        // free memory
+        //-----------------------------------------
+        tracked_syclFree(d_temp);
+        tracked_syclFree(d_workspace);
+
+        return ev_trans;
+    }
+    catch (oneapi::mkl::lapack::exception const& e) {
+        std::cerr << "oneMKL LAPACK error: " << e.what() << std::endl;
+        return sycl::event{};
+    }
+    catch (sycl::exception const& e) {
+        std::cerr << "SYCL exception: " << e.what() << std::endl;
+        return sycl::event{};
+    }
+    catch (std::exception const& e) {
+        std::cerr << "Standard exception: " << e.what() << std::endl;
+        return sycl::event{};
+    }
+#endif // !GANSU_CPU_ONLY
+}
+
 /*
 // LAPACK dgeev: non-symmetric eigenvalue decomposition (Fortran interface)
 extern "C" {
@@ -335,9 +438,10 @@ int partialEigenDecomposition(const real_t* d_matrix, real_t* d_eigenvalues, rea
         // Eigenvalues are ascending by default in Eigen
         Eigen::Map<Eigen::VectorXd>(d_eigenvalues, num_eigenvalues) = solver.eigenvalues().head(num_eigenvalues);
 
-        // Eigenvectors (transposed layout: row i = eigenvector i)
-        Eigen::Map<Eigen::MatrixXd> evecs(d_eigenvectors, size, size);
-        evecs = solver.eigenvectors().transpose();
+        // Store eigenvectors (same convention as eigenDecomposition: column j = eigvec j)
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<RowMajorMatrixXd> evecs(d_eigenvectors, size, size);
+        evecs = solver.eigenvectors(); // NOT transpose
 
         return 0;
 #ifndef GANSU_CPU_ONLY
@@ -451,22 +555,26 @@ int partialEigenDecomposition(const real_t* d_matrix, real_t* d_eigenvalues, rea
  * @details The matrix product is computed as \f$ C += AB \f$.
  * @details If the flag initialize_C_to_zero is true, the matrix C is initialized to zero before the computation.
  */
- void matrixMatrixProduct(const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const int size, const bool transpose_A, const bool transpose_B, const bool accumulate){
+void matrixMatrixProduct(const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const int size, const bool transpose_A, const bool transpose_B, const bool accumulate){
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // === Eigen CPU path ===
-        Eigen::Map<const Eigen::MatrixXd> A(d_matrix_A, size, size);
-        Eigen::Map<const Eigen::MatrixXd> B(d_matrix_B, size, size);
-        Eigen::Map<Eigen::MatrixXd> C(d_matrix_C, size, size);
-
-        auto opA = transpose_A ? A.transpose() : Eigen::Ref<const Eigen::MatrixXd>(A);
-        auto opB = transpose_B ? B.transpose() : Eigen::Ref<const Eigen::MatrixXd>(B);
+        // === Eigen CPU path (row-major storage) ===
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<const RowMajorMatrixXd> A(d_matrix_A, size, size);
+        Eigen::Map<const RowMajorMatrixXd> B(d_matrix_B, size, size);
+        Eigen::Map<RowMajorMatrixXd> C(d_matrix_C, size, size);
 
         if (accumulate) {
-            C.noalias() += opA * opB;
+            if (transpose_A && transpose_B) C.noalias() += A.transpose() * B.transpose();
+            else if (transpose_A)           C.noalias() += A.transpose() * B;
+            else if (transpose_B)           C.noalias() += A * B.transpose();
+            else                            C.noalias() += A * B;
         } else {
-            C.noalias() = opA * opB;
+            if (transpose_A && transpose_B) C.noalias() = A.transpose() * B.transpose();
+            else if (transpose_A)           C.noalias() = A.transpose() * B;
+            else if (transpose_B)           C.noalias() = A * B.transpose();
+            else                            C.noalias() = A * B;
         }
         return;
 #ifndef GANSU_CPU_ONLY
@@ -520,6 +628,67 @@ catch (oneapi::mkl::lapack::invalid_argument const& e) {
 catch (sycl::exception const& e) {
     std::cerr << "SYCL exception during gemm: " << e.what() << std::endl;
 }
+#endif // !GANSU_CPU_ONLY
+}
+
+sycl::event matrixMatrixProduct(sycl::queue& workq, const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const int size, const bool transpose_A, const bool transpose_B, const bool accumulate, const std::vector<sycl::event>& deps)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === Eigen CPU path (row-major storage) ===
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<const RowMajorMatrixXd> A(d_matrix_A, size, size);
+        Eigen::Map<const RowMajorMatrixXd> B(d_matrix_B, size, size);
+        Eigen::Map<RowMajorMatrixXd> C(d_matrix_C, size, size);
+
+        if (accumulate) {
+            if (transpose_A && transpose_B) C.noalias() += A.transpose() * B.transpose();
+            else if (transpose_A)           C.noalias() += A.transpose() * B;
+            else if (transpose_B)           C.noalias() += A * B.transpose();
+            else                            C.noalias() += A * B;
+        } else {
+            if (transpose_A && transpose_B) C.noalias() = A.transpose() * B.transpose();
+            else if (transpose_A)           C.noalias() = A.transpose() * B;
+            else if (transpose_B)           C.noalias() = A * B.transpose();
+            else                            C.noalias() = A * B;
+        }
+        return sycl::event{};
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
+    //cublasManager cublas;
+    const real_t alpha = 1.0;
+    real_t beta = 0.0;
+
+    if (!accumulate){
+        workq.memset(d_matrix_C, 0, size * size * sizeof(real_t)).wait();
+        // beta = 0.0 for initialization
+        beta = 0.0; // redundant, but for clarity
+    }else{
+        // beta = 1.0 for accumulation
+        beta = 1.0;
+    }
+
+    const oneapi::mkl::transpose transA =
+        (transpose_A) ? oneapi::mkl::transpose::trans : oneapi::mkl::transpose::nontrans;
+    const oneapi::mkl::transpose transB =
+        (transpose_B) ? oneapi::mkl::transpose::trans : oneapi::mkl::transpose::nontrans;
+
+    // Perform matrix matrix multipication
+    return oneapi::mkl::blas::column_major::gemm(
+        workq,
+        transB, transA,
+        size, size, size,
+        alpha,
+        d_matrix_B, size,
+        d_matrix_A, size,
+        beta,
+        d_matrix_C, size,
+        deps
+    );
+
 #endif // !GANSU_CPU_ONLY
 }
 
@@ -739,7 +908,7 @@ sycl::event weightedMatrixSum(sycl::queue& q, const double* d_matrix_A, const do
         for (size_t i = 0; i < n; i++) {
             d_matrix_C[i] = weight_A * d_matrix_A[i] + weight_B * d_matrix_B[i];
         }
-        return;
+        return sycl::event{}; 
 #ifndef GANSU_CPU_ONLY
     }
 
@@ -915,9 +1084,17 @@ void sqrtElements(real_t* d_vectors, const size_t size) {
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
+        // Match the GPU sqrt_kernel behaviour: clamp values below `threshold`
+        // to `threshold` before taking the square root.  Callers always pass
+        // eigenvalues of positive-semidefinite matrices (overlap, density,
+        // ...), so a slightly negative value is just floating-point noise.
+        // Without the clamp std::sqrt would produce NaN.
+        const double threshold = 1e-8;
         #pragma omp parallel for
         for (size_t i = 0; i < size; i++) {
-            d_vectors[i] = std::sqrt(d_vectors[i]);
+            double v = d_vectors[i];
+            if (v < threshold) v = threshold;
+            d_vectors[i] = std::sqrt(v);
         }
         return;
 #ifndef GANSU_CPU_ONLY
@@ -1112,6 +1289,7 @@ real_t computeMatrixTrace(const real_t* d_matrix, const int size) {
 }
 */
 
+
 /**
  * @brief Compute Core Hamiltonian Matrix (one electron integrals)
  * @param shell_type_infos Information of the shell types
@@ -1130,6 +1308,132 @@ void computeCoreHamiltonianMatrix(
     real_t *d_cgto_normalization_factors, real_t *d_overlap_matrix,
     real_t *d_core_hamiltonian_matrix, const int num_atoms, const int num_basis,
     const std::string int1e_method,
+    const bool verbose) {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path: use Obara-Saika/McMurchie-Davidson integral engine ===
+        gansu::cpu::computeCoreHamiltonianMatrix(
+            shell_type_infos, d_atoms, d_primitive_shells,
+            d_cgto_normalization_factors,
+            d_overlap_matrix, d_core_hamiltonian_matrix,
+            num_atoms, num_basis);
+
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
+    sycl::queue& workq = GPUHandle::syclqueue();
+
+
+    Int1eMethod method;
+
+    if(int1e_method == "md") method = int1e_md;
+    else if(int1e_method == "os") method = int1e_os;
+    else method = method = int1e_hybrid;
+
+    // compute the core Hamiltonian matrix
+    const int threads_per_block = 128; // the number of threads per block
+
+    const int shell_type_count = shell_type_infos.size();
+
+    workq.memset(d_overlap_matrix, 0, sizeof(real_t) * num_basis * num_basis) .wait();
+    workq.memset(d_core_hamiltonian_matrix, 0, sizeof(real_t) * num_basis * num_basis) .wait();
+
+    // Call the kernel functions from (s0|s1),... (e.g. (f|f), (d|f), (d|d), (s|d), (p|d), (d|d) for s, p, d, f shells)
+    std::vector<sycl::event> evs_nuclear;
+
+    for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
+        for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
+            const ShellTypeInfo shell_s0 = shell_type_infos[s0];
+            const ShellTypeInfo shell_s1 = shell_type_infos[s1];
+
+            const int num_shell_pairs = (s0==s1) ? (shell_s0.count*(shell_s0.count+1)/2) : (shell_s0.count*shell_s1.count); // the number of pairs of primitive shells = the number of threads
+            const int num_blocks = (num_shell_pairs + threads_per_block - 1) / threads_per_block; // the number of blocks
+
+            if(verbose){
+                std::cout << "(" << shell_type_to_shell_name(s0) << "|" << shell_type_to_shell_name(s1) << "): ";
+                std::cout << "|" << shell_type_to_shell_name(s0) << "|=" << shell_s0.count << ", ";
+                std::cout << "|" << shell_type_to_shell_name(s1) << "|=" << shell_s1.count << ", ";
+                std::cout << "|[a|b]|=" << num_shell_pairs << ", ";
+                std::cout << "num_blocks: " << num_blocks << std::endl;
+            }
+
+            int index = (2*(shell_type_count-1)-s0+1)*s0 / 2 + s1;
+            // printf("(s0,s1) = (%d, %d), idx = %d\n", s0, s1, index);
+
+
+            // call the kernel functions
+    sycl::range<1> blocks(num_blocks);
+    sycl::range<1> threads(threads_per_block);
+
+
+//launch_overlap_kinetic_kernel( int a, int b, real_t* g_overlap, real_t* g_kinetic, const PrimitiveShell *g_shell, const real_t* g_cgto_normalization_factors, const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const size_t num_threads, const int num_basis)
+            sycl::event e1 = workq.submit([&](sycl::handler& cgh){
+            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                       [=](sycl::nd_item<1> item_ct1) {
+                launch_overlap_kinetic_kernel( item_ct1,
+                    s0, s1, method, d_overlap_matrix,
+                    d_core_hamiltonian_matrix, d_primitive_shells,
+                    d_cgto_normalization_factors, shell_s0, shell_s1,
+                    num_shell_pairs, num_basis);
+            });
+            });
+            sycl::event ev_nuclear = workq.submit([&](sycl::handler& cgh){
+            cgh.depends_on(e1);
+            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
+                       [=](sycl::nd_item<1> item_ct1) {
+                launch_nuclear_attraction_kernel( item_ct1,
+                    s0, s1, method, d_core_hamiltonian_matrix, d_primitive_shells,
+                    d_cgto_normalization_factors, d_atoms, num_atoms, shell_s0,
+                    shell_s1, num_shell_pairs, num_basis, d_boys_grid);
+            });
+            });
+            evs_nuclear.push_back(ev_nuclear);
+        }
+    }
+//    work_dev.queues_wait_and_throw();
+
+    const size_t threads = static_cast<size_t>(num_basis) * num_basis;
+    sycl::event ev_symS = workq.submit([&](sycl::handler& cgh){
+    cgh.depends_on(evs_nuclear);  
+    cgh.parallel_for(sycl::range<1>(threads),
+                       [=](sycl::id<1> item) {
+                           matrixSymmetrization(item, d_overlap_matrix, num_basis);
+                       });
+    });
+    sycl::event ev_symH = workq.submit([&](sycl::handler& cgh){
+    cgh.depends_on(ev_symS);
+    cgh.parallel_for(sycl::range<1>(threads),
+                       [=](sycl::id<1> item) {
+                           matrixSymmetrization(item, d_core_hamiltonian_matrix,
+                                                 num_basis);
+                       });
+    });
+    ev_symH.wait();
+#endif // !GANSU_CPU_ONLY
+}
+
+/**
+ * @brief Compute Core Hamiltonian Matrix (one electron integrals)
+ * @param shell_type_infos Information of the shell types
+ * @param d_primitive_shells Device pointer to the primitive shells
+ * @param d_boys_grid Device pointer to the grid values of the Boys function
+ * @param d_cgto_normalization_factors Device pointer to the normalization factors of the contracted Gaussian-type orbitals
+ * @param d_overlap_matrix Device pointer to the overlap matrix to store the result
+ * @param d_core_hamiltonian_matrix Device pointer to the core Hamiltonian matrix to store the result
+ * @param num_atoms Number of atoms
+ * @param num_basis Number of basis functions
+ * @details This function computes the core Hamiltonian matrix and the overlap matrix.
+ */
+/*
+void computeCoreHamiltonianMatrix(
+    const std::vector<ShellTypeInfo> &shell_type_infos, Atom *d_atoms,
+    PrimitiveShell *d_primitive_shells, real_t *d_boys_grid,
+    real_t *d_cgto_normalization_factors, real_t *d_overlap_matrix,
+    real_t *d_core_hamiltonian_matrix, const int num_atoms, const int num_basis,
+    const std::string int1e_method,
     const bool verbose) try {
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
@@ -1140,18 +1444,14 @@ void computeCoreHamiltonianMatrix(
             d_cgto_normalization_factors,
             d_overlap_matrix, d_core_hamiltonian_matrix,
             num_atoms, num_basis);
+
         return;
 #ifndef GANSU_CPU_ONLY
     }
 
     // === GPU path ===
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-//    sycl::device wk_dev{sycl::default_selector_v};
-//    sycl::context wk_ctx{wk_dev} ;
-
     sycl::queue& workq = GPUHandle::syclqueue();
-//    sycl::queue workq;
+
     Int1eMethod method;
 
     if(int1e_method == "md") method = int1e_md;
@@ -1169,25 +1469,6 @@ void computeCoreHamiltonianMatrix(
         .memset(d_core_hamiltonian_matrix, 0,
                 sizeof(real_t) * num_basis * num_basis)
         .wait();
-
-    // make multi stream
-    const int N = (shell_type_count)*(shell_type_count+1) /2;
-    std::vector<sycl::queue> streams;
-    streams.reserve(N);
-    std::vector<sycl::queue> V_streams;
-    V_streams.reserve(N);
-
-//    std::vector<dpct::queue_ptr> streams(N);
-//    std::vector<dpct::queue_ptr> V_streams(N);
-    
-    for (int i = 0; i < N; i++) {
-//        streams.emplace_back(sycl::queue{sycl::default_selector_v,
-//                             sycl::property::queue::in_order()});
-//        V_streams.emplace_back(sycl::queue{sycl::default_selector_v,
-//                             sycl::property::queue::in_order()});
-        streams.emplace_back(GPUHandle::syclqueue());
-        V_streams.emplace_back(GPUHandle::syclqueue());
-    }
 
     // Call the kernel functions from (s0|s1),... (e.g. (f|f), (d|f), (d|d), (s|d), (p|d), (d|d) for s, p, d, f shells)
     for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
@@ -1218,7 +1499,7 @@ void computeCoreHamiltonianMatrix(
 
 
 //launch_overlap_kinetic_kernel( int a, int b, real_t* g_overlap, real_t* g_kinetic, const PrimitiveShell *g_shell, const real_t* g_cgto_normalization_factors, const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const size_t num_threads, const int num_basis)
-            streams[index].submit([&](sycl::handler& cgh){
+            workq.submit([&](sycl::handler& cgh){
 //            sycl::event e1 = streams[index].submit([&](sycl::handler& cgh){
             cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
                        [=](sycl::nd_item<1> item_ct1) {
@@ -1229,7 +1510,7 @@ void computeCoreHamiltonianMatrix(
                     num_shell_pairs, num_basis);
             });
             });
-            V_streams[index].submit([&](sycl::handler& cgh){
+            workq.submit([&](sycl::handler& cgh){
 //            cgh.depends_on(e1); //明示的依存
             cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
                        [=](sycl::nd_item<1> item_ct1) {
@@ -1241,20 +1522,9 @@ void computeCoreHamiltonianMatrix(
             });
         }
     }
-    // syncronize streams
-    for (int i = 0; i < N; i++) {
-        streams[i].wait();
-        V_streams[i].wait();
-    }
 //    work_dev.queues_wait_and_throw();
     workq.wait();
-//    dpct::dim3 blocks(int((num_basis + 31) / 32), int((num_basis + 31) / 32));
-//    dpct::dim3 threads(32, 32);
-//    sycl::range<3> blocks(1, int((num_basis + 31) / 32), int((num_basis + 31) / 32));
-//    sycl::range<3> threads(1, 32, 32);
-//    const int num_blocks_sym = (num_basis * num_basis + threads_per_block - 1) / threads_per_block;
-//    sycl::range<3> blocks(1, 1, num_blocks_sym);
-//    sycl::range<3> threads(1, 1, threads_per_block);
+
     const size_t threads = static_cast<size_t>(num_basis) * num_basis;
     workq.submit([&](sycl::handler& cgh){
     cgh.parallel_for(sycl::range<1>(threads),
@@ -1270,13 +1540,6 @@ void computeCoreHamiltonianMatrix(
                        });
     });
 
-    // destory streams
-/*
-    for (int i = 0; i < N; i++) {
-        dev_ct1.destroy_queue(streams[i]);
-        dev_ct1.destroy_queue(V_streams[i]);
-    }
-*/
 #endif // !GANSU_CPU_ONLY
 }
 catch (sycl::exception const &exc) {
@@ -1284,13 +1547,13 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
+*/
 
 int get_index_2to1_horizontal(int i, int j, const int n)
 {
     if (i > j) std::swap(i, j);
     return j - static_cast<int>(i * (i - 2 * n + 1) / 2);
 }
-
 
 size_t makeShellPairTypeInfo(const std::vector<ShellTypeInfo>& shell_type_infos, std::vector<ShellPairTypeInfo>& shell_pair_type_infos)
 {
@@ -1326,18 +1589,13 @@ void computeERIMatrix(
         gansu::cpu::computeERIMatrix(
             shell_type_infos, d_primitive_shells, d_cgto_normalization_factors,
             d_eri_matrix, num_basis);
+
         return;
 #ifndef GANSU_CPU_ONLY
     }
  
     // === GPU path ===
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//    sycl::device wk_dev{sycl::default_selector_v};
-//    sycl::context wk_ctx{wk_dev} ;
     sycl::queue& workq = GPUHandle::syclqueue();
-//    sycl::device work_dev = workq.get_device();
-//    sycl::context wk_ctx{work_dev} ;
-//    sycl::queue workq;
 
     // Zero-initialize ERI matrix (kernels use atomicAdd)
     //cudaMemset(d_eri_matrix, 0, (size_t)num_basis * num_basis * num_basis * num_basis * sizeof(real_t));
@@ -1371,19 +1629,11 @@ void computeERIMatrix(
 
     // make multi stream
     const int num_kernels = shell_quadruples.size();
-//    std::vector<dpct::queue_ptr> streams(num_kernels);
-    std::vector<sycl::queue> streams;
-    streams.reserve(num_kernels);
-    for (int i = 0; i < num_kernels; i++) {
-        streams.emplace_back(GPUHandle::syclqueue());
-//        streams[i] = dev_ct1.create_queue();
-    }
 
     // environment variable
     bool use_md = use_md_kernel();
 
     // for-loop for sorted shell-type (s0, s1, s2, s3)
-    int stream_id = 0;
     for(const auto& quadruple: shell_quadruples) {
         int s0, s1, s2, s3;
         std::tie(s0, s1, s2, s3) = quadruple;
@@ -1401,14 +1651,10 @@ void computeERIMatrix(
         const size_t head_bra = shell_pair_type_infos[get_index_2to1_horizontal(s0, s1, shell_type_count)].start_index;
         const size_t head_ket = shell_pair_type_infos[get_index_2to1_horizontal(s2, s3, shell_type_count)].start_index;
 
-//    dpct::dim3 blocks(num_blocks,1,1);
-//    dpct::dim3 threads(threads_per_block,1,1);
-//    sycl::range<3> blocks(1, 1, num_blocks);
-//    sycl::range<3> threads(1, 1, threads_per_block);
       sycl::range<1> blocks(num_blocks);
       sycl::range<1> threads(threads_per_block);
 
-          streams[stream_id].submit([&](sycl::handler& cgh){
+          workq.submit([&](sycl::handler& cgh){
             cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
                        [=](sycl::nd_item<1> item_ct1) {
                 launch_eri_kernel( item_ct1,
@@ -1432,19 +1678,10 @@ void computeERIMatrix(
             std::cout << "|braket|= " << num_braket << ", " ;
             std::cout << "num_blocks: " << num_blocks << std::endl;
         }
-        stream_id = stream_id + 1;
     }
 
-    // syncronize streams
-    for (int i = 0; i <num_kernels ; i++) {
-        streams[i].wait();
-    }
-//    dev_ct1.queues_wait_and_throw();
+    workq.wait();
 
-    // destory streams
-//    for (int i = 0; i < num_kernels; i++) {
-//        dev_ct1.destroy_queue(streams[i]);
-//    }
 #endif // !GANSU_CPU_ONLY
 }
 
@@ -1525,6 +1762,93 @@ void computeHalfTransformedERI(
     sycl::event::wait(evs);
 }
 
+void computeCoefficientMatrix(const real_t *d_fock_matrix,
+                              const real_t *d_transform_matrix,
+                              real_t *d_coefficient_matrix, const int num_basis,
+                              real_t *d_orbital_energies) {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU implementation: reuse building blocks (same logic as GPU path) ===
+        {
+            const int N = num_basis;
+            // Allocate temporaries
+            std::vector<real_t> tempMatrix(N * N);
+            std::vector<real_t> tempSymFock(N * N);
+            std::vector<real_t> tempEigenvectors(N * N);
+            std::vector<real_t> tempEigenvalues(N);
+
+            // F' = X^T * F * X
+            matrixMatrixProduct(d_transform_matrix, d_fock_matrix, tempMatrix.data(), N, true, false);
+            matrixMatrixProduct(tempMatrix.data(), d_transform_matrix, tempSymFock.data(), N, false, false);
+
+            // Diagonalize F'
+            real_t* eigenval_ptr = (d_orbital_energies != nullptr) ? d_orbital_energies : tempEigenvalues.data();
+            eigenDecomposition(tempSymFock.data(), eigenval_ptr, tempEigenvectors.data(), N);
+
+            // C = X * C'  (C' is transposed eigenvectors from eigenDecomposition)
+            matrixMatrixProduct(d_transform_matrix, tempEigenvectors.data(), d_coefficient_matrix, N, false, false);
+         }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+    // === GPU path (existing code) ===
+//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
+//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
+    sycl::queue& workq = GPUHandle::syclqueue();
+    // allocate temporary memory
+    real_t* d_tempMatrix = nullptr;
+    real_t* d_tempSymFockMatrix = nullptr;
+    real_t* d_tempEigenvectors = nullptr;
+    real_t* d_tempEigenvalues = nullptr; // if d_orbital_energies is nullptr, the eigenvalues are stored in d_tempEigenvalues
+
+    d_tempMatrix = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+    d_tempSymFockMatrix = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+    d_tempEigenvectors = tracked_syclMalloc<real_t>( num_basis * num_basis, workq);
+
+    if (d_orbital_energies == nullptr){
+        d_tempEigenvalues = tracked_syclMalloc<real_t>(num_basis, workq);
+    } else {
+        d_tempEigenvalues = d_orbital_energies;
+    }
+
+    // calculate the coefficient matrix using the eigenvectors of the Fock matrix by solving the generalized eigenvalue problem FC = SCE
+    // symmetrize the Fock matrix F' = X^T F X
+    // temp = X^T F
+    sycl::event ev1 = matrixMatrixProduct(workq,
+        d_transform_matrix, d_fock_matrix, d_tempMatrix, num_basis,
+        true, // transpose the transformation matrix X
+        false
+    );
+    // F' = temp X
+    sycl::event ev2 = matrixMatrixProduct(workq,
+        d_tempMatrix, d_transform_matrix, d_tempSymFockMatrix, num_basis,
+        false, false,
+        false, {ev1}
+    );
+
+    // diagonalize the symmetrized Fock matrix F'C' = C'E
+    sycl::event ev3 = eigenDecomposition(workq, d_tempSymFockMatrix, d_tempEigenvalues, d_tempEigenvectors, num_basis, {ev2});
+
+
+    // obtain the coefficient matrix from the eigenvectors C = X C'
+    sycl::event ev4 = matrixMatrixProduct(workq,
+        d_transform_matrix, d_tempEigenvectors, d_coefficient_matrix, num_basis,
+        false, false,
+        false, {ev3}
+    );
+    ev4.wait();
+
+    // free the temporary memory
+    tracked_syclFree(d_tempMatrix);
+    tracked_syclFree(d_tempSymFockMatrix);
+    tracked_syclFree(d_tempEigenvectors);
+
+    if (d_orbital_energies == nullptr){
+            tracked_syclFree(d_tempEigenvalues);
+    }
+#endif
+}
 
 /**
  * @brief Computes the coefficient matrix from the Fock matrix and the transformation matrix.
@@ -1536,6 +1860,7 @@ void computeHalfTransformedERI(
  * @details This function computes the coefficient matrix using the eigenvectors of the Fock matrix by solving the generalized eigenvalue problem \f$FC = SCE \f$.
  * @details To transform the generalized eigenvalue problem to the standard eigenvalue problem \f$FC = CE \f$, the transformation matrix.
  */
+/*
 void computeCoefficientMatrix(const real_t *d_fock_matrix,
                               const real_t *d_transform_matrix,
                               real_t *d_coefficient_matrix, const int num_basis,
@@ -1543,33 +1868,26 @@ void computeCoefficientMatrix(const real_t *d_fock_matrix,
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // === CPU implementation ===
-        // Solve the generalized eigenvalue problem FC = SCE
-        // F' = X^T F X, diagonalize F'C' = C'E, then C = X C'
-        const int N = num_basis;
-        Eigen::Map<const Eigen::MatrixXd> F(d_fock_matrix, N, N);
-        Eigen::Map<const Eigen::MatrixXd> X(d_transform_matrix, N, N);
-        Eigen::Map<Eigen::MatrixXd> C(d_coefficient_matrix, N, N);
+        // === CPU implementation: reuse building blocks (same logic as GPU path) ===
+        {
+            const int N = num_basis;
+            // Allocate temporaries
+            std::vector<real_t> tempMatrix(N * N);
+            std::vector<real_t> tempSymFock(N * N);
+            std::vector<real_t> tempEigenvectors(N * N);
+            std::vector<real_t> tempEigenvalues(N);
 
-        // Symmetrize: F' = X^T * F * X
-        Eigen::MatrixXd Fp = X.transpose() * F * X;
+            // F' = X^T * F * X
+            matrixMatrixProduct(d_transform_matrix, d_fock_matrix, tempMatrix.data(), N, true, false);
+            matrixMatrixProduct(tempMatrix.data(), d_transform_matrix, tempSymFock.data(), N, false, false);
 
-        // Diagonalize F'
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(Fp);
-        if (solver.info() != Eigen::Success) {
-            THROW_EXCEPTION("Eigen SelfAdjointEigenSolver failed in computeCoefficientMatrix.");
-        }
+            // Diagonalize F'
+            real_t* eigenval_ptr = (d_orbital_energies != nullptr) ? d_orbital_energies : tempEigenvalues.data();
+            eigenDecomposition(tempSymFock.data(), eigenval_ptr, tempEigenvectors.data(), N);
 
-        // Store eigenvalues if requested
-        if (d_orbital_energies != nullptr) {
-            Eigen::Map<Eigen::VectorXd>(d_orbital_energies, N) = solver.eigenvalues();
-        }
-
-        // C = X * C' (eigenvectors transposed to match row-major convention)
-        // eigenDecomposition stores eigenvector i in row i (transposed), so replicate that:
-        // C = X * eigenvectors^T  (in row-major, this is the same as the GPU path)
-        Eigen::MatrixXd Cp_T = solver.eigenvectors().transpose();
-        C = X * Cp_T;
+            // C = X * C'  (C' is transposed eigenvectors from eigenDecomposition)
+            matrixMatrixProduct(d_transform_matrix, tempEigenvectors.data(), d_coefficient_matrix, N, false, false);
+         }
         return;
 #ifndef GANSU_CPU_ONLY
     }
@@ -1672,6 +1990,7 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
+*/
 
 /**
  * @brief Compute the density matrix for the restricted Hartree-Fock method.
@@ -1687,16 +2006,16 @@ void computeDensityMatrix_RHF(const real_t* d_coefficient_matrix, real_t* d_dens
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // D(mu,nu) = 2 * sum_{i=0}^{nocc-1} C(i,mu) * C(i,nu) [row-major: C stored as (nao x nao), row i = MO i]
+        // D(i,j) = 2 * sum_{k=0}^{nocc-1} C(i,k) * C(j,k) [C stored as (nao x nao), C(AO_i, MO_k)]
         const int nocc = num_electron / 2;
         #pragma omp parallel for collapse(2)
-        for (int mu = 0; mu < num_basis; mu++) {
-            for (int nu = 0; nu < num_basis; nu++) {
+        for (int i = 0; i < num_basis; i++) {
+            for (int j = 0; j < num_basis; j++) {
                 double val = 0.0;
-                for (int i = 0; i < nocc; i++) {
-                    val += d_coefficient_matrix[i * num_basis + mu] * d_coefficient_matrix[i * num_basis + nu];
+                for (int k = 0; k < nocc; k++) {
+                    val += d_coefficient_matrix[i * num_basis + k] * d_coefficient_matrix[j * num_basis + k];
                 }
-                d_density_matrix[mu * num_basis + nu] = 2.0 * val;
+                d_density_matrix[i * num_basis + j] = 2.0 * val;
             }
         }
         return;
@@ -1738,15 +2057,15 @@ void computeDensityMatrix_UHF(const real_t* d_coefficient_matrix, real_t* d_dens
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // D(mu,nu) = sum_{i=0}^{nspin-1} C(i,mu) * C(i,nu)
+        // D(i,j) = sum_{k=0}^{nspin-1} C(i,k) * C(j,k) [C(AO_i, MO_k)]
         #pragma omp parallel for collapse(2)
-        for (int mu = 0; mu < num_basis; mu++) {
-            for (int nu = 0; nu < num_basis; nu++) {
+        for (int i = 0; i < num_basis; i++) {
+            for (int j = 0; j < num_basis; j++) {
                 double val = 0.0;
-                for (int i = 0; i < num_electron; i++) {
-                    val += d_coefficient_matrix[i * num_basis + mu] * d_coefficient_matrix[i * num_basis + nu];
+                for (int k = 0; k < num_electron; k++) {
+                    val += d_coefficient_matrix[i * num_basis + k] * d_coefficient_matrix[j * num_basis + k];
                 }
-                d_density_matrix[mu * num_basis + nu] = val;
+                d_density_matrix[i * num_basis + j] = val;
             }
         }
         return;
@@ -1856,8 +2175,9 @@ void computeFockMatrix_RHF(const real_t* d_density_matrix, const real_t* d_core_
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // F(mu,nu) = H(mu,nu) + sum_{la,si} D(la,si) * [2*(mu nu|la si) - (mu la|nu si)]
-        // ERI stored with 8-fold symmetry via get_1d_index
+        // F(mu,nu) = H(mu,nu) + sum_{k,l} D(k,l) * [(mu nu|k l) - 0.5*(mu k|nu l)]
+        // D already includes factor 2 for RHF, so this gives F = H + 2J - K
+        // ERI stored as 4D tensor: eri[mu*N^3 + nu*N^2 + la*N + si]
         const int N = num_basis;
         #pragma omp parallel for collapse(2)
         for (int mu = 0; mu < N; mu++) {
@@ -1866,10 +2186,9 @@ void computeFockMatrix_RHF(const real_t* d_density_matrix, const real_t* d_core_
                 for (int la = 0; la < N; la++) {
                     for (int si = 0; si < N; si++) {
                         double D_ls = d_density_matrix[la * N + si];
-                        // Use symmetrized 1D indexing for stored ERI
-                        size_t idx_J = gansu::gpu::get_1d_index(mu, nu, la, si, N);
-                        size_t idx_K = gansu::gpu::get_1d_index(mu, la, nu, si, N);
-                        G += D_ls * (2.0 * d_eri[idx_J] - d_eri[idx_K]);
+                        size_t idx_J = (size_t)mu*N*N*N + nu*N*N + la*N + si;
+                        size_t idx_K = (size_t)mu*N*N*N + la*N*N + nu*N + si;
+                        G += D_ls * (d_eri[idx_J] - 0.5 * d_eri[idx_K]);
                     }
                 }
                 d_fock_matrix[mu * N + nu] = d_core_hamiltonian_matrix[mu * N + nu] + G;
@@ -1935,10 +2254,8 @@ void computeFockMatrix_UHF(const real_t* d_density_matrix_a, const real_t* d_den
                         double Da_kl = d_density_matrix_a[k * N + l];
                         double Db_kl = d_density_matrix_b[k * N + l];
                         double Dt_kl = Da_kl + Db_kl;
-                        size_t idx_J = gansu::gpu::get_1d_index(i, j, k, l, N);
-                        size_t idx_K = gansu::gpu::get_1d_index(i, k, j, l, N);
-                        double eri_J = d_eri[idx_J];
-                        double eri_K = d_eri[idx_K];
+                        double eri_J = d_eri[(size_t)i*N*N*N + j*N*N + k*N + l];
+                        double eri_K = d_eri[(size_t)i*N*N*N + k*N*N + j*N + l];
                         Ga += Dt_kl * eri_J - Da_kl * eri_K;
                         Gb += Dt_kl * eri_J - Db_kl * eri_K;
                     }
@@ -2022,10 +2339,8 @@ void computeFockMatrix_ROHF(
                     for (int l = 0; l < N; l++) {
                         double Dc_kl = d_density_matrix_closed[k * N + l];
                         double Do_kl = d_density_matrix_open[k * N + l];
-                        size_t idx_J = gansu::gpu::get_1d_index(i, j, k, l, N);
-                        size_t idx_K = gansu::gpu::get_1d_index(i, k, j, l, N);
-                        double eri_J = d_eri[idx_J];
-                        double eri_K = d_eri[idx_K];
+                        double eri_J = d_eri[(size_t)i*N*N*N + j*N*N + k*N + l];
+                        double eri_K = d_eri[(size_t)i*N*N*N + k*N*N + j*N + l];
                         J_closed += Dc_kl * eri_J;
                         J_open   += Do_kl * eri_J;
                         K_closed += Dc_kl * eri_K;
@@ -2038,60 +2353,50 @@ void computeFockMatrix_ROHF(
             }
         }
 
-        // Step 2: Transform to MO basis using Eigen
-        Eigen::Map<const Eigen::MatrixXd> C(d_coefficient_matrix, N, N);
-        Eigen::Map<const Eigen::MatrixXd> S(d_overlap_matrix, N, N);
-        Eigen::Map<Eigen::MatrixXd> Fc(d_fock_matrix_closed, N, N);
-        Eigen::Map<Eigen::MatrixXd> Fo(d_fock_matrix_open, N, N);
-        Eigen::Map<Eigen::MatrixXd> F(d_fock_matrix, N, N);
+        // Step 2-4: Reuse building blocks (same logic as GPU path)
+        {
+            std::vector<real_t> temp1(N * N), temp2(N * N);
+            std::vector<real_t> F_MO_closed(N * N), F_MO_open(N * N), R_MO(N * N, 0.0);
 
-        // F_MO_closed = C^T * F_AO_closed * C
-        Eigen::MatrixXd F_MO_closed = C.transpose() * Fc * C;
-        // F_MO_open = C^T * F_AO_open * C
-        Eigen::MatrixXd F_MO_open = C.transpose() * Fo * C;
+            // F_MO_closed = C^T * F_closed * C
+            matrixMatrixProduct(d_coefficient_matrix, d_fock_matrix_closed, temp1.data(), N, true, false);
+            matrixMatrixProduct(temp1.data(), d_coefficient_matrix, F_MO_closed.data(), N);
 
-        // Step 3: Build unified Fock matrix R_MO
-        const auto Acc = ROH_parameters.Acc;
-        const auto Bcc = ROH_parameters.Bcc;
-        const auto Aoo = ROH_parameters.Aoo;
-        const auto Boo = ROH_parameters.Boo;
-        const auto Avv = ROH_parameters.Avv;
-        const auto Bvv = ROH_parameters.Bvv;
+            // F_MO_open = C^T * F_open * C
+            matrixMatrixProduct(d_coefficient_matrix, d_fock_matrix_open, temp1.data(), N, true, false);
+            matrixMatrixProduct(temp1.data(), d_coefficient_matrix, F_MO_open.data(), N);
 
-        Eigen::MatrixXd R_MO = Eigen::MatrixXd::Zero(N, N);
-        for (int i = 0; i < N; i++) {
-            for (int j = i; j < N; j++) {
-                // Determine shell types
-                enum { CLOSED, OPEN, VIRTUAL } shell_i, shell_j;
-                if (i < num_closed) shell_i = CLOSED;
-                else if (i < num_closed + num_open) shell_i = OPEN;
-                else shell_i = VIRTUAL;
-                if (j < num_closed) shell_j = CLOSED;
-                else if (j < num_closed + num_open) shell_j = OPEN;
-                else shell_j = VIRTUAL;
+            // Step 3: Build unified Fock matrix R_MO (same as computeUnifiedFockMatrix_ROHF_kernel)
+            const auto Acc = ROH_parameters.Acc, Bcc = ROH_parameters.Bcc;
+            const auto Aoo = ROH_parameters.Aoo, Boo = ROH_parameters.Boo;
+            const auto Avv = ROH_parameters.Avv, Bvv = ROH_parameters.Bvv;
 
-                double d = 0.0;
-                if (shell_i == CLOSED && shell_j == CLOSED) {
-                    d = 2.0 * (Acc * F_MO_open(i, j) + Bcc * (F_MO_closed(i, j) - F_MO_open(i, j)));
-                } else if (shell_i == CLOSED && shell_j == OPEN) {
-                    d = 2.0 * (F_MO_closed(i, j) - F_MO_open(i, j));
-                } else if (shell_i == CLOSED && shell_j == VIRTUAL) {
-                    d = F_MO_closed(i, j);
-                } else if (shell_i == OPEN && shell_j == OPEN) {
-                    d = 2.0 * (Aoo * F_MO_open(i, j) + Boo * (F_MO_closed(i, j) - F_MO_open(i, j)));
-                } else if (shell_i == OPEN && shell_j == VIRTUAL) {
-                    d = 2.0 * F_MO_open(i, j);
-                } else if (shell_i == VIRTUAL && shell_j == VIRTUAL) {
-                    d = 2.0 * (Avv * F_MO_open(i, j) + Bvv * (F_MO_closed(i, j) - F_MO_open(i, j)));
-                }
+            for (int i = 0; i < N; i++) {
+                for (int j = i; j < N; j++) {
+                    enum { CLOSED, OPEN, VIRTUAL } si, sj;
+                    si = (i < num_closed) ? CLOSED : (i < num_closed + num_open) ? OPEN : VIRTUAL;
+                    sj = (j < num_closed) ? CLOSED : (j < num_closed + num_open) ? OPEN : VIRTUAL;
 
-                R_MO(i, j) = d;
-                if (i != j) R_MO(j, i) = d;
-            }
+                    double fc = F_MO_closed[i * N + j], fo = F_MO_open[i * N + j];
+                    double d = 0.0;
+                    if      (si == CLOSED && sj == CLOSED)  d = 2.0 * (Acc * fo + Bcc * (fc - fo));
+                    else if (si == CLOSED && sj == OPEN)    d = 2.0 * (fc - fo);
+                    else if (si == CLOSED && sj == VIRTUAL)  d = fc;
+                    else if (si == OPEN   && sj == OPEN)    d = 2.0 * (Aoo * fo + Boo * (fc - fo));
+                    else if (si == OPEN   && sj == VIRTUAL)  d = 2.0 * fo;
+                    else if (si == VIRTUAL && sj == VIRTUAL) d = 2.0 * (Avv * fo + Bvv * (fc - fo));
+
+                    R_MO[i * N + j] = d;
+                    if (i != j) R_MO[j * N + i] = d;
+                 }
+             }
+
+            // Step 4: F = S * C * R_MO * C^T * S
+            matrixMatrixProduct(d_overlap_matrix, d_coefficient_matrix, temp1.data(), N);
+            matrixMatrixProduct(temp1.data(), R_MO.data(), temp2.data(), N);
+            matrixMatrixProduct(temp2.data(), d_coefficient_matrix, temp1.data(), N, false, true);
+            matrixMatrixProduct(temp1.data(), d_overlap_matrix, d_fock_matrix, N);
         }
-
-        // Step 4: Transform back to AO: F_AO = S * C * R_MO * C^T * S
-        F = S * C * R_MO * C.transpose() * S;
         return;
 #ifndef GANSU_CPU_ONLY
     }
@@ -2633,20 +2938,22 @@ void computeDIISErrorMatrix(const real_t *d_overlap_matrix,
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // === CPU implementation ===
+        // === CPU implementation (row-major) ===
         // DIIS error = FDS - SDF, optionally transformed: X(FDS-SDF)X^T
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
         const int N = num_basis;
-        Eigen::Map<const Eigen::MatrixXd> F(d_fock_matrix, N, N);
-        Eigen::Map<const Eigen::MatrixXd> D(d_density_matrix, N, N);
-        Eigen::Map<const Eigen::MatrixXd> S(d_overlap_matrix, N, N);
-        Eigen::Map<Eigen::MatrixXd> E(d_diis_error_matrix, N, N);
+        Eigen::Map<const RowMajorMatrixXd> F(d_fock_matrix, N, N);
+        Eigen::Map<const RowMajorMatrixXd> D(d_density_matrix, N, N);
+        Eigen::Map<const RowMajorMatrixXd> S(d_overlap_matrix, N, N);
+        Eigen::Map<RowMajorMatrixXd> E(d_diis_error_matrix, N, N);
 
-        Eigen::MatrixXd FDS = F * D * S;
-        Eigen::MatrixXd SDF = S * D * F;
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> FDS = F * D * S;
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> SDF = S * D * F;
+
         E = FDS - SDF;
 
         if (is_include_transform) {
-            Eigen::Map<const Eigen::MatrixXd> X(d_transform_matrix, N, N);
+            Eigen::Map<const RowMajorMatrixXd> X(d_transform_matrix, N, N);
             E = (X * E * X.transpose()).eval();
         }
         return;
@@ -2760,11 +3067,14 @@ void computeFockMatrixDIIS(real_t *d_error_matrices, real_t *d_fock_matrices,
         // Solve B * c = rhs
         Eigen::VectorXd c = B.colPivHouseholderQr().solve(rhs);
 
-        // F_new = sum_i c_i * F_i
-        Eigen::Map<Eigen::MatrixXd> F_new(d_new_fock_matrix, num_basis, num_basis);
-        F_new = c(0) * Eigen::Map<const Eigen::MatrixXd>(&d_fock_matrices[0], num_basis, num_basis);
-        for (int i = 1; i < num_prev; i++) {
-            F_new += c(i) * Eigen::Map<const Eigen::MatrixXd>(&d_fock_matrices[i * nn], num_basis, num_basis);
+        // F_new = sum_i c_i * F_i (element-wise weighted sum, layout-independent)
+        std::memset(d_new_fock_matrix, 0, nn * sizeof(real_t));
+        for (int i = 0; i < num_prev; i++) {
+            const double ci = c(i);
+            const real_t* Fi = &d_fock_matrices[i * nn];
+            for (size_t k = 0; k < nn; k++) {
+                d_new_fock_matrix[k] += ci * Fi[k];
+            }
         }
         return;
 #ifndef GANSU_CPU_ONLY
@@ -3081,12 +3391,18 @@ void choleskyDecomposition(double *d_A, const int N) try {
 #ifndef GANSU_CPU_ONLY
     if (!gpu_available()) {
 #endif
-        // === Eigen CPU path ===
-        Eigen::Map<Eigen::MatrixXd> A(d_A, N, N);
-        Eigen::LLT<Eigen::MatrixXd> llt(A);
-        // Store lower triangular L, zero upper triangle
+        // === Eigen CPU path (row-major) ===
+        // GPU does Cholesky with UPPER fill on row-major data, then zeros upper triangle.
+        // Row-major UPPER Cholesky = column-major LOWER Cholesky on the transposed matrix.
+        // For symmetric A, this yields L such that A = L * L^T (L is lower triangular).
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<RowMajorMatrixXd> A(d_A, N, N);
+        Eigen::LLT<Eigen::MatrixXd> llt(A);  // Eigen computes col-major L from A
         Eigen::MatrixXd L = llt.matrixL();
-        A = L;
+        // Store back as row-major, zero upper triangle
+        for (int i = 0; i < N; i++)
+            for (int j = 0; j < N; j++)
+                A(i, j) = (i >= j) ? L(i, j) : 0.0;
         return;
 #ifndef GANSU_CPU_ONLY
     }
@@ -3170,6 +3486,29 @@ catch (sycl::exception const &exc) {
  * @param row The number of columns.
  */
 void solve_lower_triangular(double* d_A, double* d_B, int row, int col) {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path: solve L * X = B for X using Eigen ===
+        // d_A is row-major lower triangular (row x row), d_B is row-major (row x col)
+        // After solving, result overwrites d_B.
+        {
+            using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+            Eigen::Map<RowMajorMatrixXd> A(d_A, row, row);
+            Eigen::Map<RowMajorMatrixXd> B(d_B, row, col);
+
+            // A is lower triangular in row-major. Eigen's triangularView<Lower> works on the mapped matrix.
+            // Solve L * X = B → X = L^{-1} * B
+            Eigen::MatrixXd X = A.triangularView<Eigen::Lower>().solve(B);
+
+            // Copy result back to d_B (row-major)
+            B = X;
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     try {
         sycl::queue& workq = GPUHandle::syclqueue();
 
@@ -3247,6 +3586,7 @@ void solve_lower_triangular(double* d_A, double* d_B, int row, int col) {
                   << exc.what() << std::endl;
         std::exit(1);
     }
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -3313,6 +3653,8 @@ void compute_RI_IntermediateMatrixB(
         .wait();
 
     // Compute the two-center ERIs of the auxiliary basis functions
+    gansu::report_progress("integrals_ri", 0, 0, nullptr);  // 2-center start
+    std::cout << "[RI] Computing 2-center ERIs (Naux=" << num_auxiliary_basis << ")..." << std::endl;
     computeTwoCenterERIs(
         auxiliary_shell_type_infos,
         d_auxiliary_primitive_shells,
@@ -3323,12 +3665,14 @@ void compute_RI_IntermediateMatrixB(
         d_auxiliary_schwarz_upper_bound_factors,
         schwarz_screening_threshold,
         verbose);
-
+    std::cout << "[RI] 2-center ERIs done." << std::endl;
 
     // // Compute the inverse of the two-center ERI matrix (it is overwritten with its inverse)
     // invertMatrix(d_two_center_eri, num_auxiliary_basis);
 
     // Cholesky decomposition of the inverse of the two-center ERI matrix (it is overwritten with the result)
+    gansu::report_progress("integrals_ri", 1, 0, nullptr);  // Cholesky
+    std::cout << "[RI] Cholesky decomposition..." << std::endl;
     choleskyDecomposition(d_two_center_eri, num_auxiliary_basis);
 
     // Allocate device memory for the three-center ERIs
@@ -3347,6 +3691,8 @@ void compute_RI_IntermediateMatrixB(
         .wait();
 
     // Compute the three-center ERIs of the auxiliary basis functions and the basis functions
+    gansu::report_progress("integrals_ri", 2, 0, nullptr);  // 3-center start
+    std::cout << "[RI] Computing 3-center ERIs (Naux=" << num_auxiliary_basis << ", Nbasis=" << num_basis << ")..." << std::endl;
     computeThreeCenterERIs(
         shell_type_infos,
         shell_pair_type_infos,
@@ -3364,10 +3710,16 @@ void compute_RI_IntermediateMatrixB(
         d_auxiliary_schwarz_upper_bound_factors,
         schwarz_screening_threshold,
         verbose);
+    std::cout << "[RI] 3-center ERIs done." << std::endl;
+
     // Compute the intermediate matrix B
+    gansu::report_progress("integrals_ri", 3, 0, nullptr);  // B matrix
+    std::cout << "[RI] Building B matrix (L^-1 * 3c-ERI)..." << std::endl;
     solve_lower_triangular(d_two_center_eri, d_three_center_eri, num_auxiliary_basis, num_basis*num_basis);
     workq.memcpy(d_intermediate_matrix_B, d_three_center_eri,
                  sizeof(real_t) * num_auxiliary_basis * num_basis * num_basis);
+    std::cout << "[RI] B matrix done." << std::endl;
+    gansu::report_progress("integrals_ri", 4, 0, nullptr);  // RI done
 
     tracked_syclFree(d_two_center_eri);
     tracked_syclFree(d_three_center_eri);
@@ -3388,6 +3740,18 @@ void computeIntermediateMatrixB(
     // B_{\mu\nu}^p = \sum_{q}^{M_\textrm{aux}} (\mu\nu|q)L_{qp}
     // B[p][\mu][\nu] = \sum_{q}^{M_\textrm{aux}} T[q][\mu][\nu] * L[q][p]
 
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        gansu::cpu::computeRIIntermediateMatrixB_cpu(
+            d_three_center_eri, d_two_center_eri, d_intermediate_matrix_B,
+            num_basis, num_auxiliary_basis);
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     const int num_threads = 256;
     const int num_blocks = (num_auxiliary_basis * num_basis * num_basis + num_threads - 1) / num_threads;
     sycl::queue& workq = GPUHandle::syclqueue();
@@ -3398,6 +3762,7 @@ void computeIntermediateMatrixB(
                 d_three_center_eri, d_two_center_eri, d_intermediate_matrix_B,
                 num_basis, num_auxiliary_basis);
         });
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -3421,6 +3786,67 @@ void computeFockMatrix_RI_RHF_with_density_matrix(
     real_t* d_W,
     real_t* d_T,
     real_t* d_V){
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        {
+            const size_t nao = num_basis;
+            const size_t nao2 = nao * nao;
+            const size_t naux = num_auxiliary_basis;
+
+            // W[P] = sum_{mu nu} B[P][mu][nu] * D[mu][nu]  (contract B with density)
+            for (size_t P = 0; P < naux; P++) {
+                double sum = 0.0;
+                for (size_t ij = 0; ij < nao2; ij++) {
+                    sum += d_intermediate_matrix_B[P * nao2 + ij] * d_density_matrix[ij];
+                }
+                d_W[P] = sum;
+            }
+
+            // J = sum_P W[P] * B[P]
+            gansu::cpu::weighted_sum_matrices_cpu(d_J, d_intermediate_matrix_B, d_W, num_basis, num_auxiliary_basis);
+
+            // K: T[P] = D^T * B[P], V[P] = T[P]^T * B[P], K = sum_P V[P]
+            // T[P][mu][nu] = sum_la D[la][mu] * B[P][la][nu]  (D^T * B[P])
+            for (size_t P = 0; P < naux; P++) {
+                const real_t* Bp = d_intermediate_matrix_B + P * nao2;
+                real_t* Tp = d_T + P * nao2;
+                for (size_t mu = 0; mu < nao; mu++) {
+                    for (size_t nu = 0; nu < nao; nu++) {
+                        double sum = 0.0;
+                        for (size_t la = 0; la < nao; la++) {
+                            sum += d_density_matrix[la * nao + mu] * Bp[la * nao + nu];
+                        }
+                        Tp[mu * nao + nu] = sum;
+                    }
+                }
+            }
+            // V[P][mu][nu] = sum_la T[P][la][mu] * B[P][la][nu]  (T[P]^T * B[P])
+            for (size_t P = 0; P < naux; P++) {
+                const real_t* Tp = d_T + P * nao2;
+                const real_t* Bp = d_intermediate_matrix_B + P * nao2;
+                real_t* Vp = d_V + P * nao2;
+                for (size_t mu = 0; mu < nao; mu++) {
+                    for (size_t nu = 0; nu < nao; nu++) {
+                        double sum = 0.0;
+                        for (size_t la = 0; la < nao; la++) {
+                            sum += Tp[la * nao + mu] * Bp[la * nao + nu];
+                        }
+                        Vp[mu * nao + nu] = sum;
+                    }
+                }
+            }
+            gansu::cpu::sum_matrices_cpu(d_K, d_V, num_basis, num_auxiliary_basis);
+
+            // F = H + J - 0.5*K
+            gansu::cpu::computeFockMatrix_RI_RHF_cpu(d_core_hamiltonian_matrix, d_J, d_K, d_fock_matrix, num_basis);
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     sycl::queue& workq = GPUHandle::syclqueue();
     //cublasManager cublas;
 //    dpct::blas::descriptor_ptr cublasHandle = GPUHandle::cublas();
@@ -3521,6 +3947,7 @@ void computeFockMatrix_RI_RHF_with_density_matrix(
                        d_fock_matrix, num_basis);
              });
     workq.wait_and_throw();
+#endif // !GANSU_CPU_ONLY
 }
 /**/
 
@@ -3564,6 +3991,75 @@ void computeFockMatrix_RI_RHF_with_coefficient_matrix(
     real_t* d_X,
     real_t* d_X_packed)
 {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        {
+            const size_t nao = num_basis;
+            const size_t nao2 = nao * nao;
+            const size_t naux = num_auxiliary_basis;
+            const size_t nocc = num_occ;
+
+            // W[P] = sum_{mu nu} B[P][mu][nu] * D[mu][nu]
+            for (size_t P = 0; P < naux; P++) {
+                double sum = 0.0;
+                for (size_t ij = 0; ij < nao2; ij++) {
+                    sum += d_intermediate_matrix_B[P * nao2 + ij] * d_density_matrix[ij];
+                }
+                d_W[P] = sum;
+            }
+
+            // J = sum_P W[P] * B[P]
+            gansu::cpu::weighted_sum_matrices_cpu(d_J, d_intermediate_matrix_B, d_W, num_basis, num_auxiliary_basis);
+
+            // K via coefficient matrix:
+            // GANSU stores C row-major with C[AO=row, MO=col], i.e.,
+            // d_coefficient_matrix[nu * nao + i] = C[nu, i].
+            // GPU cublas computes X[P, mu, i] = sum_nu C[nu, i] * B[P, mu, nu]
+            // (i.e., X[P] = B[P] * C_occ) and stores it at
+            // d_X[P*nao*nocc + mu*nocc + i].
+            std::memset(d_K, 0, nao2 * sizeof(real_t));
+            for (size_t P = 0; P < naux; P++) {
+                const real_t* Bp = d_intermediate_matrix_B + P * nao2;
+                real_t* Xp = d_X + P * nao * nocc;
+                for (size_t mu = 0; mu < nao; mu++) {
+                    for (size_t i = 0; i < nocc; i++) {
+                        double sum = 0.0;
+                        for (size_t nu = 0; nu < nao; nu++) {
+                            // C[nu, i] * B[P, mu, nu]
+                            sum += d_coefficient_matrix[nu * nao + i] * Bp[mu * nao + nu];
+                        }
+                        Xp[mu * nocc + i] = sum;
+                    }
+                }
+           }
+
+            // Pack X: X_packed[mu][P*nocc+k] = X[P*nao*nocc + mu*nocc + k]
+            gansu::cpu::packThreeDimensionalTensorX_cpu(d_X, d_X_packed, num_basis, num_auxiliary_basis, num_occ);
+
+            // K = 2 * X_packed^T * X_packed:  (nao x nao) = (nao x naux*nocc)^T * (nao x naux*nocc)
+            // Row-major: X_packed[mu][j] where j = P*nocc+k, dimensions (nao x naux*nocc)
+            // K[mu][nu] = 2 * sum_j X_packed[mu][j] * X_packed[nu][j]
+            const size_t naux_nocc = naux * nocc;
+            for (size_t mu = 0; mu < nao; mu++) {
+                for (size_t nu = 0; nu < nao; nu++) {
+                    double sum = 0.0;
+                    for (size_t j = 0; j < naux_nocc; j++) {
+                        sum += d_X_packed[mu * naux_nocc + j] * d_X_packed[nu * naux_nocc + j];
+                    }
+                    d_K[mu * nao + nu] = 2.0 * sum;
+                }
+            }
+
+            // F = H + J - 0.5*K
+            gansu::cpu::computeFockMatrix_RI_RHF_cpu(d_core_hamiltonian_matrix, d_J, d_K, d_fock_matrix, num_basis);
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     sycl::queue& workq = GPUHandle::syclqueue();
 
     double alpha = 1.0;
@@ -3660,6 +4156,7 @@ void computeFockMatrix_RI_RHF_with_coefficient_matrix(
                            d_fock_matrix, num_basis);
                    });
     workq.wait_and_throw();
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -3770,15 +4267,13 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
 //    dpct::blas::descriptor_ptr cublasHandle = GPUHandle::cublas();
      sycl::queue& workq = GPUHandle::syclqueue();
 
-    // the following is used in the two kernels. So, if necessary, it should be changed for each kernel.
-    const int num_threads = 256;
-    const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+    const size_t nao2 = (size_t)num_basis * num_basis;
 
     ////////////////////////////////// compute J-matrix //////////////////////////////////
     real_t* d_J = nullptr;
     real_t* d_density_matrix = nullptr;
     try {
-        d_J = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_J = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3786,7 +4281,7 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
             std::string(e.what()));
     }
     try {
-        d_density_matrix = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_density_matrix = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3808,21 +4303,39 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
             std::string(e.what()));
     }
 
-    real_t alpha = 1.0;
-    real_t beta = 0.0;
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path for J-matrix ===
+        for (int P = 0; P < num_auxiliary_basis; P++) {
+            double sum = 0.0;
+            for (size_t ij = 0; ij < nao2; ij++) {
+                sum += d_intermediate_matrix_B[P * nao2 + ij] * d_density_matrix[ij];
+            }
+            d_W[P] = sum;
+        }
+        gansu::cpu::weighted_sum_matrices_cpu(d_J, d_intermediate_matrix_B, d_W, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+    } else {
+        // === GPU path for J-matrix ===
+        const int num_threads = 256;
+        const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+        real_t alpha = 1.0;
+        real_t beta = 0.0;
 
-    oneapi::mkl::blas::column_major::gemv(workq, oneapi::mkl::transpose::trans, num_basis*num_basis,
-                            num_auxiliary_basis, alpha, d_intermediate_matrix_B,
-                            num_basis*num_basis, d_density_matrix, 1, beta, d_W, 1);
-//    cublasDgemv(cublasHandle, CUBLAS_OP_T, num_basis*num_basis, num_auxiliary_basis, &alpha, d_intermediate_matrix_B, num_basis*num_basis, d_density_matrix, 1, &beta, d_W, 1);
+        oneapi::mkl::blas::column_major::gemv(workq, oneapi::mkl::transpose::trans, num_basis*num_basis,
+                                num_auxiliary_basis, alpha, d_intermediate_matrix_B,
+                                num_basis*num_basis, d_density_matrix, 1, beta, d_W, 1);
+//       cublasDgemv(cublasHandle, CUBLAS_OP_T, num_basis*num_basis, num_auxiliary_basis, &alpha, d_intermediate_matrix_B, num_basis*num_basis, d_density_matrix, 1, &beta, d_W, 1);
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                               weighted_sum_matrices_kernel(item_ct1,
+                                   d_J, d_intermediate_matrix_B, d_W, num_basis,
+                                   num_auxiliary_basis, false);
+                           });
 
-    // J = sum(W[i] * B[i])
-    workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           weighted_sum_matrices_kernel(item_ct1,
-                               d_J, d_intermediate_matrix_B, d_W, num_basis,
-                               num_auxiliary_basis, false);
-                       });
+    }
+#endif
 
     // free the memory
     tracked_syclFree(d_W);
@@ -3832,7 +4345,7 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
     real_t* d_T = nullptr;
     real_t* d_V = nullptr;
     try {
-        d_T = tracked_syclMalloc<real_t>(num_auxiliary_basis * num_basis * num_basis, workq);
+        d_T = tracked_syclMalloc<real_t>(num_auxiliary_basis * nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3840,7 +4353,7 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
             std::string(e.what()));
     }
     try {
-        d_V = tracked_syclMalloc<real_t>(num_auxiliary_basis * num_basis * num_basis, workq);
+        d_V = tracked_syclMalloc<real_t>(num_auxiliary_basis * nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3851,7 +4364,7 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
     ////////////// compute Ka-matrix //////////////
     real_t* d_Ka = nullptr;
     try {
-        d_Ka = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_Ka = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3859,29 +4372,37 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
             std::string(e.what()));
     }
 
-    // T^p = B^p Da^T
-    // Note: cublasDgemmBatched should be used?
+    // T^p = B^p Da^T (matrixMatrixProduct already has CPU fallback)
     for(int p=0; p<num_auxiliary_basis; p++){
-        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], d_density_matrix_a, &d_T[p*num_basis*num_basis], num_basis, false, true);
+        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], d_density_matrix_a, &d_T[p*nao2], num_basis, false, true);
     }
 
     // V^p = B^p (T^p)^T
-    // Note: cublasDgemmBatched should be used?
     for(int p=0; p<num_auxiliary_basis; p++){
-        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], &d_T[p*num_basis*num_basis], &d_V[p*num_basis*num_basis], num_basis, false, true);
+        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], &d_T[p*nao2], &d_V[p*num_basis*num_basis], num_basis, false, true);
     }
 
     // Ka = sum(V^p)
-    workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           sum_matrices_kernel(item_ct1, d_Ka, d_V, num_basis,
-                                               num_auxiliary_basis, false);
-                       });
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        gansu::cpu::sum_matrices_cpu(d_Ka, d_V, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+    } else {
+        const int num_threads = 256;
+        const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                               sum_matrices_kernel(item_ct1, d_Ka, d_V, num_basis,
+                                                   num_auxiliary_basis, false);
+                           });
+    }
+#endif
 
     ////////////// compute Kb-matrix //////////////
     real_t* d_Kb = nullptr;
     try {
-        d_Kb = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_Kb = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3892,21 +4413,31 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
     // T^p = B^p Da^T
     // Note: cublasDgemmBatched should be used?
     for(int p=0; p<num_auxiliary_basis; p++){
-        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], d_density_matrix_b, &d_T[p*num_basis*num_basis], num_basis, false, true);
+        matrixMatrixProduct(&d_intermediate_matrix_B[p*nao2], d_density_matrix_b, &d_T[p*num_basis*num_basis], num_basis, false, true);
     }
 
     // V^p = B^p (T^p)^T
     // Note: cublasDgemmBatched should be used?
     for(int p=0; p<num_auxiliary_basis; p++){
-        matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], &d_T[p*num_basis*num_basis], &d_V[p*num_basis*num_basis], num_basis, false, true);
+        matrixMatrixProduct(&d_intermediate_matrix_B[p*nao2], &d_T[p*num_basis*num_basis], &d_V[p*num_basis*num_basis], num_basis, false, true);
     }
 
     // Kb = sum(V^p)
-    workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           sum_matrices_kernel(item_ct1, d_Kb, d_V, num_basis,
-                                               num_auxiliary_basis, false);
-                       });
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        gansu::cpu::sum_matrices_cpu(d_Kb, d_V, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+    } else {
+        const int num_threads = 256;
+        const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                              sum_matrices_kernel(item_ct1, d_Kb, d_V, num_basis,
+                                                   num_auxiliary_basis, false);
+                           });
+    }
+#endif
 
     // free the memory
     tracked_syclFree(d_T);
@@ -3916,18 +4447,29 @@ void computeFockMatrix_RI_UHF(const real_t *d_density_matrix_a,
 
     // F_a = H + J - K_a
     // F_b = H + J - K_b
-    workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           computeFockMatrix_RI_UHF_kernel(item_ct1, 
-                               d_core_hamiltonian_matrix, d_J, d_Ka,
-                               d_fock_matrix_a, num_basis);
-                       });
-    workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           computeFockMatrix_RI_UHF_kernel(item_ct1,
-                               d_core_hamiltonian_matrix, d_J, d_Kb,
-                               d_fock_matrix_b, num_basis);
-                       });
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        gansu::cpu::computeFockMatrix_RI_UHF_cpu(d_core_hamiltonian_matrix, d_J, d_Ka, d_fock_matrix_a, num_basis);
+        gansu::cpu::computeFockMatrix_RI_UHF_cpu(d_core_hamiltonian_matrix, d_J, d_Kb, d_fock_matrix_b, num_basis);
+#ifndef GANSU_CPU_ONLY
+    } else {
+        const int num_threads = 256;
+        const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                               computeFockMatrix_RI_UHF_kernel(item_ct1, 
+                                   d_core_hamiltonian_matrix, d_J, d_Ka,
+                                   d_fock_matrix_a, num_basis);
+                           });
+        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                               computeFockMatrix_RI_UHF_kernel(item_ct1,
+                                   d_core_hamiltonian_matrix, d_J, d_Kb,
+                                   d_fock_matrix_b, num_basis);
+                           });
+    }
+#endif
 
     // free the memory
     tracked_syclFree(d_J);
@@ -3953,14 +4495,15 @@ void computeFockMatrix_RI_ROHF(
     sycl::queue& workq = GPUHandle::syclqueue();
     //cublasManager cublas;
 //    dpct::blas::descriptor_ptr cublasHandle = GPUHandle::cublas();
+    const size_t nao2 = (size_t)num_basis * num_basis;
 
-    real_t* d_temp_F_MO_closed = nullptr; // Fock matrix for the closed-shell MO
-    real_t* d_temp_F_MO_open = nullptr; // Fock matrix for the open-shell MO
-    real_t* d_temp_R_MO = nullptr; /// unified Fock matrix R_MO
+    real_t* d_temp_F_MO_closed = nullptr;
+    real_t* d_temp_F_MO_open = nullptr;
+    real_t* d_temp_R_MO = nullptr;
     real_t* d_temp_matrix1 = nullptr;
     real_t* d_temp_matrix2 = nullptr;
     try {
-        d_temp_F_MO_closed = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_temp_F_MO_closed = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3968,7 +4511,7 @@ void computeFockMatrix_RI_ROHF(
             std::string(e.what()));
     }
     try {
-        d_temp_F_MO_open = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_temp_F_MO_open = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3976,7 +4519,7 @@ void computeFockMatrix_RI_ROHF(
             std::string(e.what()));
     }
     try {
-        d_temp_R_MO = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_temp_R_MO = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3984,7 +4527,7 @@ void computeFockMatrix_RI_ROHF(
             std::string(e.what()));
     }
     try {
-        d_temp_matrix1 = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_temp_matrix1 = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -3992,7 +4535,7 @@ void computeFockMatrix_RI_ROHF(
             std::string(e.what()));
     }
     try {
-        d_temp_matrix2 = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+        d_temp_matrix2 = tracked_syclMalloc<real_t>(nao2, workq);
     }
     catch (sycl::exception const& e) {
         THROW_EXCEPTION(
@@ -4002,15 +4545,12 @@ void computeFockMatrix_RI_ROHF(
 
     {// compute the Fock matrices for the closed- and open-shell orbitals using RI approximation
 
-        // the following is used in the two kernels. So, if necessary, it should be changed for each kernel.
-        const int num_threads = 256;
-        const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
 
         ////////////////////////////////// compute J-matrix //////////////////////////////////
         real_t* d_J = nullptr;
         real_t* d_density_matrix = nullptr;
         try {
-            d_J = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+            d_J = tracked_syclMalloc<real_t>(nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4018,7 +4558,7 @@ void computeFockMatrix_RI_ROHF(
                 std::string(e.what()));
         }
         try {
-            d_density_matrix = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+            d_density_matrix = tracked_syclMalloc<real_t>(nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4040,34 +4580,51 @@ void computeFockMatrix_RI_ROHF(
                 std::string(e.what()));
         }
 
-        real_t alpha = 1.0;
-        real_t beta = 0.0;
+#ifndef GANSU_CPU_ONLY
+        if (!gpu_available()) {
+#endif
+            // === CPU path for J ===
+            for (int P = 0; P < num_auxiliary_basis; P++) {
+                double sum = 0.0;
+                for (size_t ij = 0; ij < nao2; ij++) {
+                    sum += d_intermediate_matrix_B[P * nao2 + ij] * d_density_matrix[ij];
+                }
+                d_W[P] = sum;
+            }
+            gansu::cpu::weighted_sum_matrices_cpu(d_J, d_intermediate_matrix_B, d_W, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+        } else {
+            // === GPU path for J ===
+            const int num_threads = 256;
+            const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
 
-    oneapi::mkl::blas::column_major::gemv(workq, oneapi::mkl::transpose::trans, num_basis*num_basis,
-                            num_auxiliary_basis, alpha, d_intermediate_matrix_B,
-                            num_basis*num_basis, d_density_matrix, 1, beta, d_W, 1);
-//        cublasDgemv(cublasHandle, CUBLAS_OP_T, num_basis*num_basis, num_auxiliary_basis, &alpha, d_intermediate_matrix_B, num_basis*num_basis, d_density_matrix, 1, &beta, d_W, 1);
+            double alpha = 1.0;
+            double beta = 0.0;
 
-        // J = sum(W[i] * B[i])
-        workq.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                weighted_sum_matrices_kernel(item_ct1, d_J, d_intermediate_matrix_B, d_W,
-                                             num_basis, num_auxiliary_basis,
-                                             false);
-            });
+            oneapi::mkl::blas::column_major::gemv(workq, oneapi::mkl::transpose::trans, num_basis*num_basis,
+                                num_auxiliary_basis, alpha, d_intermediate_matrix_B,
+                                num_basis*num_basis, d_density_matrix, 1, beta, d_W, 1);
+//            cublasDgemv(cublasHandle, CUBLAS_OP_T, num_basis*num_basis, num_auxiliary_basis, &alpha, d_intermediate_matrix_B, num_basis*num_basis, d_density_matrix, 1, &beta, d_W, 1);
 
+            // J = sum(W[i] * B[i])
+            workq.parallel_for(
+               sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    weighted_sum_matrices_kernel(item_ct1, d_J, d_intermediate_matrix_B, d_W,
+                                                 num_basis, num_auxiliary_basis,
+                                                 false);
+                });
 
+        }
+#endif
 
-
-        // free the memory
         tracked_syclFree(d_W);
 
         ////////////////////////////////// compute Kclosed-matrix //////////////////////////////////
         real_t* d_T = nullptr;
         real_t* d_V = nullptr;
         try {
-            d_T = tracked_syclMalloc<real_t>(num_auxiliary_basis * num_basis * num_basis, workq);
+            d_T = tracked_syclMalloc<real_t>(num_auxiliary_basis * nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4075,7 +4632,7 @@ void computeFockMatrix_RI_ROHF(
                 std::string(e.what()));
         }
         try {
-            d_V = tracked_syclMalloc<real_t>(num_auxiliary_basis * num_basis * num_basis, workq);
+            d_V = tracked_syclMalloc<real_t>(num_auxiliary_basis * nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4083,10 +4640,9 @@ void computeFockMatrix_RI_ROHF(
                 std::string(e.what()));
         }
 
-        ////////////// compute Kclosed-matrix //////////////
         real_t* d_Kclosed = nullptr;
         try {
-            d_Kclosed = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+            d_Kclosed = tracked_syclMalloc<real_t>(nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4094,29 +4650,36 @@ void computeFockMatrix_RI_ROHF(
                 std::string(e.what()));
         }
 
-        // T^p = B^p Da^T
-        // Note: cublasDgemmBatched should be used?
         for(int p=0; p<num_auxiliary_basis; p++){
-            matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], d_density_matrix, &d_T[p*num_basis*num_basis], num_basis, false, true);
+            matrixMatrixProduct(&d_intermediate_matrix_B[p*nao2], d_density_matrix, &d_T[p*nao2], num_basis, false, true);
         }
 
         // V^p = B^p (T^p)^T
-        // Note: cublasDgemmBatched should be used?
         for(int p=0; p<num_auxiliary_basis; p++){
             matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], &d_T[p*num_basis*num_basis], &d_V[p*num_basis*num_basis], num_basis, false, true);
         }
 
         // Kclosed = sum(V^p)
-        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                sum_matrices_kernel(item_ct1, d_Kclosed, d_V, num_basis,
-                                    num_auxiliary_basis, false);
-            });
+#ifndef GANSU_CPU_ONLY
+        if (!gpu_available()) {
+#endif
+            gansu::cpu::sum_matrices_cpu(d_Kclosed, d_V, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+        } else {
+            const int num_threads = 256;
+            const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+            workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    sum_matrices_kernel(item_ct1, d_Kclosed, d_V, num_basis,
+                                        num_auxiliary_basis, false);
+                });
+        }
+#endif
 
         ////////////// compute Kopen-matrix //////////////
         real_t* d_Kopen = nullptr;
         try {
-            d_Kopen = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+            d_Kopen = tracked_syclMalloc<real_t>(nao2, workq);
         }
         catch (sycl::exception const& e) {
             THROW_EXCEPTION(
@@ -4127,26 +4690,31 @@ void computeFockMatrix_RI_ROHF(
         // D = 0.5*D_closed + D_open
         weightedMatrixSum(workq, d_density_matrix_closed, d_density_matrix_open, d_density_matrix, 0.5, 1.0, num_basis);
 
-        // T^p = B^p Da^T
-        // Note: cublasDgemmBatched should be used?
         for(int p=0; p<num_auxiliary_basis; p++){
-            matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], d_density_matrix, &d_T[p*num_basis*num_basis], num_basis, false, true);
+            matrixMatrixProduct(&d_intermediate_matrix_B[p*nao2], d_density_matrix, &d_T[p*nao2], num_basis, false, true);
         }
 
-        // V^p = B^p (T^p)^T
-        // Note: cublasDgemmBatched should be used?
         for(int p=0; p<num_auxiliary_basis; p++){
-            matrixMatrixProduct(&d_intermediate_matrix_B[p*num_basis*num_basis], &d_T[p*num_basis*num_basis], &d_V[p*num_basis*num_basis], num_basis, false, true);
+            matrixMatrixProduct(&d_intermediate_matrix_B[p*nao2], &d_T[p*nao2], &d_V[p*num_basis*num_basis], num_basis, false, true);
         }
+        // Kopen = sum(V^p)
+#ifndef GANSU_CPU_ONLY
+        if (!gpu_available()) {
+#endif
+            gansu::cpu::sum_matrices_cpu(d_Kopen, d_V, num_basis, num_auxiliary_basis);
+#ifndef GANSU_CPU_ONLY
+        } else {
+            const int num_threads = 256;
+            const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+            workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    sum_matrices_kernel(item_ct1, d_Kopen, d_V, num_basis,
+                                        num_auxiliary_basis, false);
+                });
 
-        // Kclosed = sum(V^p)
-        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                sum_matrices_kernel(item_ct1, d_Kopen, d_V, num_basis,
-                                    num_auxiliary_basis, false);
-            });
+        }
+#endif
 
-        // free the memory
         tracked_syclFree(d_T);
         tracked_syclFree(d_V);
 
@@ -4154,44 +4722,80 @@ void computeFockMatrix_RI_ROHF(
 
         // Fclosed = H + J - 0.5*Kclosed
         // Fopen = 0.5*(H + J - Kopen)
-        workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                computeFockMatrix_RI_ROHF_kernel(item_ct1,
-                    d_core_hamiltonian_matrix, d_J, d_Kclosed, d_Kopen,
-                    d_fock_matrix_closed, d_fock_matrix_open, num_basis);
-            });
+#ifndef GANSU_CPU_ONLY
+        if (!gpu_available()) {
+#endif
+            gansu::cpu::computeFockMatrix_RI_ROHF_cpu(d_core_hamiltonian_matrix, d_J, d_Kclosed, d_Kopen, d_fock_matrix_closed, d_fock_matrix_open, num_basis);
+#ifndef GANSU_CPU_ONLY
+        } else {
+            const int num_threads = 256;
+            const int num_blocks = (num_basis * num_basis + num_threads - 1) / num_threads;
+            workq.parallel_for(sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    computeFockMatrix_RI_ROHF_kernel(item_ct1,
+                        d_core_hamiltonian_matrix, d_J, d_Kclosed, d_Kopen,
+                        d_fock_matrix_closed, d_fock_matrix_open, num_basis);
+                });
+        }
+#endif
 
-        // free the memory
         tracked_syclFree(d_J);
         tracked_syclFree(d_Kclosed);
         tracked_syclFree(d_Kopen);
         tracked_syclFree(d_density_matrix);
     }
 
-
-
-    { // Transforms the Fock matrices from AO to the MO
-        // F_MO_closed = C^T F_AO_closed C
+    { // Transforms the Fock matrices from AO to the MO (matrixMatrixProduct has CPU fallback)
         matrixMatrixProduct(d_coefficient_matrix, d_fock_matrix_closed, d_temp_matrix1, num_basis, true, false);
         matrixMatrixProduct(d_temp_matrix1, d_coefficient_matrix, d_temp_F_MO_closed, num_basis, false, false);
 
-        // F_MO_open = C F_AO_open C
         matrixMatrixProduct(d_coefficient_matrix, d_fock_matrix_open, d_temp_matrix1, num_basis, true, false);
         matrixMatrixProduct(d_temp_matrix1, d_coefficient_matrix, d_temp_F_MO_open, num_basis, false, false);
     }
 
     { // compute the unified Fock matrix R_MO
-        const size_t num_elements = num_basis * (num_basis+1) / 2;
-        const size_t threads_per_block = 256;
-        const size_t num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-        workq.parallel_for(
-            sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-            [=](sycl::nd_item<1> item_ct1) {
-                computeUnifiedFockMatrix_ROHF_kernel(item_ct1,
-                    d_temp_F_MO_closed, d_temp_F_MO_open, ROH_parameters,
-                    d_temp_R_MO, num_closed, num_open, num_basis);
-            });
-    }
+#ifndef GANSU_CPU_ONLY
+        if (!gpu_available()) {
+#endif
+            // === CPU path: unified Fock matrix ===
+            const int N = num_basis;
+            const auto Acc = ROH_parameters.Acc, Bcc = ROH_parameters.Bcc;
+            const auto Aoo = ROH_parameters.Aoo, Boo = ROH_parameters.Boo;
+            const auto Avv = ROH_parameters.Avv, Bvv = ROH_parameters.Bvv;
+            for (int i = 0; i < N; i++) {
+                for (int j = i; j < N; j++) {
+                    enum { CLOSED, OPEN, VIRTUAL };
+                    int si = (i < num_closed) ? CLOSED : ((i < num_closed + num_open) ? OPEN : VIRTUAL);
+                    int sj = (j < num_closed) ? CLOSED : ((j < num_closed + num_open) ? OPEN : VIRTUAL);
+                    real_t Fc = d_temp_F_MO_closed[i * N + j];
+                    real_t Fo = d_temp_F_MO_open[i * N + j];
+                    real_t d = 0.0;
+                    if      (si == CLOSED && sj == CLOSED)  d = 2.0 * (Acc * Fo + Bcc * (Fc - Fo));
+                    else if (si == CLOSED && sj == OPEN)    d = 2.0 * (Fc - Fo);
+                    else if (si == CLOSED && sj == VIRTUAL)  d = Fc;
+                    else if (si == OPEN && sj == OPEN)      d = 2.0 * (Aoo * Fo + Boo * (Fc - Fo));
+                    else if (si == OPEN && sj == VIRTUAL)    d = 2.0 * Fo;
+                    else if (si == VIRTUAL && sj == VIRTUAL) d = 2.0 * (Avv * Fo + Bvv * (Fc - Fo));
+                    d_temp_R_MO[i * N + j] = d;
+                    if (i != j) d_temp_R_MO[j * N + i] = d;
+                }
+            }
+#ifndef GANSU_CPU_ONLY
+        } else {
+            // === GPU path: unified Fock matrix ===
+            const size_t num_elements = num_basis * (num_basis+1) / 2;
+            const size_t threads_per_block = 256;
+            const size_t num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+            workq.parallel_for(
+                sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+                [=](sycl::nd_item<1> item_ct1) {
+                    computeUnifiedFockMatrix_ROHF_kernel(item_ct1,
+                        d_temp_F_MO_closed, d_temp_F_MO_open, ROH_parameters,
+                        d_temp_R_MO, num_closed, num_open, num_basis);
+                });
+        }
+        }
+#endif
 
     { // Transform the unified Fock matrix from MO to AO by F_AO = S*C*R_MO*C^T*S
         // temp1 = S*C
@@ -4218,21 +4822,34 @@ catch (sycl::exception const &exc) {
 }
 
 void computeTwoCenterERIs(
-    const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos, 
-    const PrimitiveShell* d_auxiliary_primitive_shells, 
-    const real_t* d_auxiliary_cgto_normalization_factors, 
-    real_t* d_two_center_eri, 
+    const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    real_t* d_two_center_eri,
     const int num_auxiliary_basis,
     const real_t* d_boys_grid,
     const real_t* d_auxiliary_schwarz_upper_bound_factors,
     const real_t schwarz_screening_threshold,
     const bool verbose)
 {
-//    dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//    sycl::queue& workq = GPUHandle::syclsolver();
-//    sycl::device work_dev = workq.get_device();
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        std::cout << "[CPU RI] Computing 2-center ERIs... Naux=" << num_auxiliary_basis << std::endl;
+        gansu::cpu::computeTwoCenterERIs(
+            auxiliary_shell_type_infos,
+            d_auxiliary_primitive_shells,
+            d_auxiliary_cgto_normalization_factors,
+            d_two_center_eri,
+            num_auxiliary_basis);
+        std::cout << "[CPU RI] 2-center ERIs done" << std::endl;
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
 
-    // ここに２中心積分を計算するコードを書く    
+    // === GPU path ===
+    sycl::queue &workq = GPUHandle::syclqueue();
     const int threads_per_block = 128;
     const int auxiliary_shell_type_count = auxiliary_shell_type_infos.size();
 
@@ -4254,15 +4871,8 @@ void computeTwoCenterERIs(
 
     // make multi stream
     const int num_kernels = shell_pairs.size();
-//    std::vector<dpct::queue_ptr> streams(num_kernels);
-    std::vector<sycl::queue> streams;
-    streams.reserve(num_kernels);
-    for (int i = 0; i < num_kernels; i++) {
-        streams.emplace_back(GPUHandle::syclqueue());
-    }
 
     // for-loop for sorted shell-type (s0, s1)
-    int stream_id = 0;
     for(const auto& pair: shell_pairs) {
         int s0, s1;
         std::tie(s0, s1) = pair;
@@ -4277,7 +4887,7 @@ void computeTwoCenterERIs(
 
 
         // real_t*, PrimitiveShell*, real_t*, ShellTypeInfo, ShellTypeInfo, int, int
-            streams[stream_id++].submit([&](sycl::handler& cgh){
+            workq.submit([&](sycl::handler& cgh){
             cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
                        [=](sycl::nd_item<1> item_ct1) {
                 gpu::launch_2center_kernel(item_ct1,
@@ -4297,22 +4907,15 @@ void computeTwoCenterERIs(
             std::cout << "num_blocks: " << num_blocks << std::endl;
         }
     }
-    for (int i = 0; i < num_kernels; i++) {
-        streams[i].wait();
-    }
 
-    // syncronize streams
-//    dev_ct1.queues_wait_and_throw();
-
-    // destory streams
-//    for (int i = 0; i < num_kernels; i++) {
-//        dev_ct1.destroy_queue(streams[i]);
-//    }
+    workq.wait(); 
+#endif // !GANSU_CPU_ONLY
 }
 
 inline int calcIdx_triangular_(int a, int b, int N){
     return (int)(a*N - (a*(a-1))/2) + (b-a);
 }
+
 
 void computeThreeCenterERIs(
     const std::vector<ShellTypeInfo>& shell_type_infos,
@@ -4332,7 +4935,26 @@ void computeThreeCenterERIs(
     const real_t schwarz_screening_threshold,
     const bool verbose)
 {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        std::cout << "[CPU RI] Computing 3-center ERIs... Naux=" << num_auxiliary_basis << " Nbasis=" << num_basis << std::endl;
+        gansu::cpu::computeThreeCenterERIs(
+            shell_type_infos,
+            d_primitive_shells,
+            d_cgto_normalization_factors,
+            auxiliary_shell_type_infos,
+            d_auxiliary_primitive_shells,
+            d_auxiliary_cgto_normalization_factors,
+            d_three_center_eri,
+            num_basis,
+            num_auxiliary_basis);
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     const int threads_per_block = 128;
     const int shell_type_count = shell_type_infos.size();
     const int auxiliary_shell_type_count = auxiliary_shell_type_infos.size();
@@ -4359,16 +4981,11 @@ void computeThreeCenterERIs(
 
 
     // make multi stream
-    const int num_kernels = shell_triples.size();
-//    std::vector<dpct::queue_ptr> streams(num_kernels);
-    std::vector<sycl::queue> streams;
-    streams.reserve(num_kernels);
-    for (int i = 0; i < num_kernels; i++) {
-        streams.emplace_back(GPUHandle::syclqueue());
-    }
+    sycl::queue& workq = GPUHandle::syclqueue();
+    std::vector<sycl::event> events;
+    events.reserve(shell_triples.size());
 
     // for-loop for sorted shell-type (s0, s1, s2, s3)
-    int stream_id = 0;
     for(const auto& triple: shell_triples) {
         int s0, s1, s2;
         std::tie(s0, s1, s2) = triple;
@@ -4377,16 +4994,11 @@ void computeThreeCenterERIs(
         const ShellTypeInfo shell_s1 = shell_type_infos[s1];
         const ShellTypeInfo shell_s2 = auxiliary_shell_type_infos[s2];
 
-//        const int num_tasks = ( (s0==s1) ? (shell_s0.count*(shell_s0.count+1)/2) : (shell_s0.count*shell_s1.count) ) * shell_s2.count; // the number of pairs of primitive shells = the number of threads
         const size_t num_tasks = ( (s0==s1) ? ((size_t)shell_s0.count*(shell_s0.count+1)/2) : ((size_t)shell_s0     .count*shell_s1.count) ) * (size_t)shell_s2.count; // the number of pairs of primitive shells = the number of t     hreads
         const size_t num_blocks = (num_tasks + threads_per_block - 1) / threads_per_block; // the number of blo     cks
 
-
-//        sycl::range<3> blocks(1, 1, num_blocks);
-//        sycl::range<3> threads(1, 1, threads_per_block);
-
-        // real_t*, PrimitiveShell*, real_t*, ShellTypeInfo, ShellTypeInfo, int, int
-            streams[stream_id++].submit([&](sycl::handler& cgh){
+        sycl::event ev = 
+            workq.submit([&](sycl::handler& cgh){
             const size_t shell_pair_index = shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index;
             const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
             const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
@@ -4398,16 +5010,14 @@ void computeThreeCenterERIs(
                     d_auxiliary_primitive_shells, d_cgto_normalization_factors,
                     d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
                     num_tasks, num_basis, 
-//                    &d_primitive_shell_pair_indices[shell_pair_type_infos
-//                      [calcIdx_triangular_(s0, s1, shell_type_count)] .start_index],
                     dp_ind,
-//                    &d_schwarz_upper_bound_factors[shell_pair_type_infos
-//                      [calcIdx_triangular_(s0, s1, shell_type_count)] .start_index],
                     schwarz_bound,
                     d_auxiliary_schwarz_upper_bound_factors, 
                     schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
             });
             });
+
+        events.push_back(ev);
 
         if(verbose){
             std::cout << "(" << shell_type_to_shell_name(s0) << shell_type_to_shell_name(s1) << "|" << shell_type_to_shell_name(s2)<< "): ";
@@ -4419,17 +5029,11 @@ void computeThreeCenterERIs(
         }
 
     }
-    for (int i = 0; i < num_kernels; i++) {
-        streams[i].wait();
-    }
 
     // syncronize streams
-//    dev_ct1.queues_wait_and_throw();
+    for (auto& ev : events) ev.wait();
 
-    // destory streams
-//    for (int i = 0; i < num_kernels; i++) {
-//        dev_ct1.destroy_queue(streams[i]);
-//    }
+#endif // !GANSU_CPU_ONLY
 }
 
 /**
@@ -4514,13 +5118,32 @@ void computeSchwarzUpperBounds(
  * @details This function computes the Schwarz upper bounds for the shell pairs.
  */
 void computeAuxiliarySchwarzUpperBounds(
-    const std::vector<ShellTypeInfo>& shell_aux_type_infos, 
-    const PrimitiveShell* d_primitive_shells_aux, 
-    const real_t* d_boys_grid, 
-    const real_t* d_cgto_aux_normalization_factors, 
-    real_t* d_upper_bound_factors_aux, 
+    const std::vector<ShellTypeInfo>& shell_aux_type_infos,
+    const PrimitiveShell* d_primitive_shells_aux,
+    const real_t* d_boys_grid,
+    const real_t* d_cgto_aux_normalization_factors,
+    real_t* d_upper_bound_factors_aux,
     const bool verbose)
 {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        {
+            int num_aux = 0;
+            for (const auto& sti : shell_aux_type_infos) num_aux += sti.count;
+            // For CPU fallback, fill with 1.0 (no screening)
+            // Proper computation would use gansu::cpu::computeAuxiliarySchwarzUpperBounds
+            // but the auxiliary Schwarz bounds are only used for screening optimization.
+            for (int i = 0; i < num_aux; i++) {
+                d_upper_bound_factors_aux[i] = 1.0;
+            }
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
     const int threads_per_block = 256; // the number of threads per block
     const int shell_type_count = shell_aux_type_infos.size();
 
@@ -4543,6 +5166,7 @@ void computeAuxiliarySchwarzUpperBounds(
             });
             });
     }
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -4921,8 +5545,6 @@ void computeFockMatrix_Direct_RHF(
     std::vector<int *> &d_global_counters,
     std::vector<int *> &d_min_skipped_columns, real_t *d_fock_matrix_replicas,
     const int num_fock_replicas, const int verbose, bool &is_first_call) try {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& main_q = GPUHandle::syclqueue();
     if (is_first_call) {
         main_q.memset(d_fock_matrix_prev, 0, sizeof(real_t) * num_basis * num_basis) .wait();
@@ -4936,11 +5558,6 @@ void computeFockMatrix_Direct_RHF(
     }
     makeDensityMatrixDifferenceShellPairs(d_density_matrix_diff_shell, d_density_matrix_diff, d_primitive_shells, d_primitive_shell_pair_indices, num_primitive_shells, num_basis);
     main_q.wait_and_throw();
-
-    //int h_num_screened_shell_quartets = 0;
-    //int* d_num_screened_shell_quartets;
-    //cudaMalloc(&d_num_screened_shell_quartets, sizeof(int));
-    //cudaMemset(d_num_screened_shell_quartets, 0, sizeof(int));
 
     // compute the electron repulsion integrals
     const int num_threads_per_block = 256;
@@ -4966,15 +5583,9 @@ void computeFockMatrix_Direct_RHF(
 
     // make multi stream
     const int num_kernels = static_cast<int>(shell_quadruples.size());
-    // main_q と同じ device/context を使って複数 queue を作る
-    std::vector<sycl::queue> queues;
-    queues.reserve(num_kernels);
-    auto dev = main_q.get_device();
-    auto ctx = main_q.get_context();
 
-    for (int i = 0; i < num_kernels; ++i) {
-        queues.emplace_back(ctx, dev);
-    }
+    std::vector<sycl::event> kernel_events;
+    kernel_events.reserve(num_kernels);
 
     // for-loop for sorted shell-type (s0, s1, s2, s3)
     int kernel_idx = 0;
@@ -4996,7 +5607,6 @@ void computeFockMatrix_Direct_RHF(
         const size_t num_blocks = (num_braket + num_threads_per_block - 1) / num_threads_per_block; // the number of blocks
         const size_t head_bra = shell_pair_type_infos[get_index_2to1_horizontal(s0, s1, shell_type_count)].start_index;
         const size_t head_ket = shell_pair_type_infos[get_index_2to1_horizontal(s2, s3, shell_type_count)].start_index;
-        auto& workq = queues[kernel_idx];
 
         if (s0 <= 1 && s1 <= 1 && s2 <= 1 && s3 <= 1) {
             // initialzie global counters and minimum skipped columns for dynamic screening
@@ -5006,10 +5616,20 @@ void computeFockMatrix_Direct_RHF(
             const int num_ket_groups = (num_ket + task_group_size - 1) / task_group_size;
             const int num_init_blocks = (num_bra_groups + num_threads_per_block - 1) / num_threads_per_block;
             //cudaMemset(d_global_counters[kernel_idx], 0, sizeof(int) * num_bra_groups);
-            workq.memset(d_global_counters[kernel_idx], 0,
+
+            sycl::event ev_mem = main_q.memset(d_global_counters[kernel_idx], 0,
                                         sizeof(int) * num_bra_groups);
-            initializeMinSkippedColumns(workq, d_min_skipped_columns[kernel_idx],
-                     num_bra_groups, num_ket_groups);
+
+            sycl::event ev_init = main_q.submit([&](sycl::handler& cgh) {
+                auto min_skipped = d_min_skipped_columns[kernel_idx];
+                cgh.depends_on(ev_mem);
+                cgh.parallel_for(
+                    sycl::range<1>(num_bra_groups),
+                    [=](sycl::id<1> idx) {
+                        min_skipped[idx] = num_ket_groups;
+                    });
+
+            });
 
             if (!((s0==0 && s1==0 && s2==0 && s3==0) || (s0==0 && s1==0 && s2==0 && s3==1)
                || (s0==0 && s1==0 && s2==1 && s3==1) || (s0==0 && s1==1 && s2==0 && s3==1)
@@ -5017,72 +5637,79 @@ void computeFockMatrix_Direct_RHF(
                 {
                     std::cerr << "Invalid shell type: " << s0 << "," << s1 << "," << s2 << "," << s3 << "\n";
                     std::exit(1);
-                }
+            }
 
-            int* d_global_counter = d_global_counters[kernel_idx];
-            int* d_min_skipped_column = d_min_skipped_columns[kernel_idx];
+//            int* d_global_counter = d_global_counters[kernel_idx];
+//            int* d_min_skipped_column = d_min_skipped_columns[kernel_idx];
 
-            int s_ket_group_idx = 0;
-            bool s_significant_flag = false;
+            sycl::event ev_kernel =
+                main_q.submit([&](sycl::handler& cgh) {
+                    auto d_global_counter = d_global_counters[kernel_idx];
+                    auto d_min_skipped_column = d_min_skipped_columns[kernel_idx];
+                    cgh.depends_on(ev_init);
 
-            workq.submit([&](sycl::handler& cgh) {
+                    sycl::local_accessor<int, 1> s_ket_group_idx(sycl::range<1>(1), cgh);
+                    sycl::local_accessor<bool, 1> s_significant_flag(sycl::range<1>(1), cgh);
+                    sycl::local_accessor<real_t, 1> s_schwarz_upper_bound(sycl::range<1>(1), cgh);
 
-                sycl::local_accessor<int, 1> s_ket_group_idx(sycl::range<1>(1), cgh);
-                sycl::local_accessor<bool, 1> s_significant_flag(sycl::range<1>(1), cgh);
-                sycl::local_accessor<real_t, 1> s_schwarz_upper_bound(sycl::range<1>(1), cgh);
-
-                cgh.parallel_for(sycl::nd_range<1>(num_cuda_blocks * num_threads_per_block, num_threads_per_block),
-                [=](sycl::nd_item<1> item) {
-                    launch_eri_kernel_dynamic( item,
-                    s0, s1, s2, s3,
-                    d_fock_matrix_replicas,
-                    d_primitive_shells,
-                    d_primitive_shell_pair_indices,
-                    d_cgto_normalization_factors,
-                    shell_s0, shell_s1, shell_s2, shell_s3,
-                    schwarz_screening_threshold,
-                    d_schwarz_upper_bound_factors,
-                    num_basis,
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(num_cuda_blocks * num_threads_per_block, num_threads_per_block),
+                        [=] (sycl::nd_item<1> item) {
+                        launch_eri_kernel_dynamic(item,
+                        s0, s1, s2, s3,
+                        d_fock_matrix_replicas,
+                        d_primitive_shells,
+                        d_primitive_shell_pair_indices,
+                        d_cgto_normalization_factors,
+                        shell_s0, shell_s1, shell_s2, shell_s3,
+                        schwarz_screening_threshold,
+                        d_schwarz_upper_bound_factors,
+                        num_basis,
 num_primitive_shells, 
-                    d_boys_grid,
-                    d_density_matrix_diff,
+                        d_boys_grid,
+                        d_density_matrix_diff,
 d_density_matrix_diff_shell,
-                    d_global_counter,
-                    d_min_skipped_column,
-                    head_bra, head_ket,
-                    num_bra, num_ket,
-                    num_fock_replicas,
-                    s_ket_group_idx,
-                    s_significant_flag,
-                    s_schwarz_upper_bound);
-                });
-            });
-workq.wait_and_throw();
+                        d_global_counter,
+                        d_min_skipped_column,
+                        head_bra, head_ket,
+                        num_bra, num_ket,
+                        num_fock_replicas,
+                        s_ket_group_idx,
+                        s_significant_flag,
+                        s_schwarz_upper_bound);
+                    });
+               });
+
+            kernel_events.push_back(ev_kernel);
         }
         else {
-            workq.submit([&](sycl::handler& cgh) {
-                cgh.parallel_for( sycl::nd_range<1>(num_blocks * num_threads_per_block, num_threads_per_block),
-                [=](sycl::nd_item<1> item) {
-//                    launch_MD_direct_SCF_1T1SP(
+
+        sycl::event ev_kernel =
+            main_q.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(num_blocks * num_threads_per_block,
+                                      num_threads_per_block),
+                    [=](sycl::nd_item<1> item) {
                     RysERI_direct(
-                    item,
-                    d_fock_matrix_replicas,
+                        item,
+                        d_fock_matrix_replicas,
 d_density_matrix_diff,
-                    d_primitive_shells,
-                    num_fock_replicas,
-                    d_cgto_normalization_factors,
-                    shell_s0, shell_s1, shell_s2, shell_s3,
-                    num_braket,
-                    schwarz_screening_threshold,
-                    d_schwarz_upper_bound_factors,
-                    d_primitive_shell_pair_indices,
-                    num_basis,
-                    d_boys_grid,
-                    head_bra,
-                    head_ket);
-                });
+                        d_primitive_shells,
+                        num_fock_replicas,
+                        d_cgto_normalization_factors,
+                        shell_s0, shell_s1, shell_s2, shell_s3,
+                        num_braket,
+                        schwarz_screening_threshold,
+                        d_schwarz_upper_bound_factors,
+                        d_primitive_shell_pair_indices,
+                        num_basis,
+                        d_boys_grid,
+                        head_bra,
+                        head_ket);
+                    });
             });
-workq.wait_and_throw();
+
+            kernel_events.push_back(ev_kernel);
         }
         kernel_idx++;
 
@@ -5102,25 +5729,30 @@ workq.wait_and_throw();
     main_q.wait_and_throw();
 
     // syncronize streams
-    for (auto& workq : queues) {
-        workq.wait();
+    for (auto& ev : kernel_events) {
+        ev.wait();
     }
 
     const int num_blocks_fock = ((num_basis * (num_basis + 1) / 2) + num_threads_per_block - 1) / num_threads_per_block;
     //composeFockMatrix<<<num_blocks_fock, num_threads_per_block>>>(d_fock_matrix, d_fock_matrix_replicas, d_core_hamiltonian_matrix, num_basis, num_fock_replicas, is_first_call);
-    main_q.parallel_for(
-        sycl::nd_range<1>(num_blocks_fock * num_threads_per_block, num_threads_per_block),
-        [=](sycl::nd_item<1> item) {
-            composeFockMatrix(item, d_fock_matrix_prev, d_fock_matrix_replicas,
-                              d_core_hamiltonian_matrix, num_basis,
-                              num_fock_replicas, is_first_call);
-        });
-    main_q.wait();
-    main_q.memcpy(d_fock_matrix, d_fock_matrix_prev,
-                 sizeof(real_t) * num_basis * num_basis).wait();
+    sycl::event ev_comp =
+        main_q.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(kernel_events);
 
-    //cudaDeviceSynchronize();
-    // update D_old = D_new for the next iteration
+            cgh.parallel_for(
+               sycl::nd_range<1>(num_blocks_fock * num_threads_per_block,
+                                 num_threads_per_block),
+                [=](sycl::nd_item<1> item) {
+                    composeFockMatrix(item, d_fock_matrix_prev, d_fock_matrix_replicas,
+                        d_core_hamiltonian_matrix, num_basis,
+                        num_fock_replicas, is_first_call);
+                });
+        });
+    ev_comp.wait();
+
+    main_q.memcpy(d_fock_matrix, d_fock_matrix_prev,
+                  sizeof(real_t) * num_basis * num_basis).wait();
+
     main_q.memcpy(d_density_matrix_diff, d_density_matrix,
                  sizeof(real_t) * num_basis * num_basis).wait();
 
@@ -5128,8 +5760,6 @@ workq.wait_and_throw();
         is_first_call = false;
     }
 
-    //cudaMemcpy(&h_num_screened_shell_quartets, d_num_screened_shell_quartets, sizeof(int), cudaMemcpyDeviceToHost);
-    //std::cout << "Number of screened shell quartets: " << h_num_screened_shell_quartets << std::endl;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -5151,15 +5781,30 @@ catch (sycl::exception const &exc) {
 
 
 
-
-
-
-
-
 void computeMullikenPopulation_RHF(const real_t *d_density_matrix,
-                                   const real_t *overlap_matrix,
+                                   const real_t *d_overlap_matrix,
                                    real_t *mulliken_population_basis,
-                                   const int num_basis) try {
+                                   const int num_basis)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        // population[i] = (D * S)[i, i] = sum_k D[i, k] * S[k, i]
+        const int N = num_basis;
+        #pragma omp parallel for
+        for (int i = 0; i < N; i++) {
+            double sum = 0.0;
+            for (int k = 0; k < N; k++) {
+                sum += d_density_matrix[i * N + k] * d_overlap_matrix[k * N + i];
+            }
+            mulliken_population_basis[i] = sum;
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+ 
+    // === GPU path ===
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& workq = GPUHandle::syclqueue();
@@ -5180,7 +5825,7 @@ void computeMullikenPopulation_RHF(const real_t *d_density_matrix,
     workq.parallel_for(
             sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
             [=](sycl::nd_item<1> item_ct1) {
-            compute_diagonal_of_product(item_ct1, d_density_matrix, overlap_matrix,
+            compute_diagonal_of_product(item_ct1, d_density_matrix, d_overlap_matrix,
                                         d_mulliken_population, num_basis);
         });
 
@@ -5192,18 +5837,35 @@ void computeMullikenPopulation_RHF(const real_t *d_density_matrix,
 
     // Free the memory for the temporary matrix
     tracked_syclFree(d_mulliken_population);
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+#endif // !GANSU_CPU_ONLY
 }
 
 void computeMullikenPopulation_UHF(const real_t *d_density_matrix_a,
                                    const real_t *d_density_matrix_b,
                                    const real_t *overlap_matrix,
                                    real_t *mulliken_population_basis,
-                                   const int num_basis) try {
+                                   const int num_basis)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        // population[i] = ((D_a + D_b) * S)[i, i]
+        const int N = num_basis;
+        #pragma omp parallel for
+        for (int i = 0; i < N; i++) {
+            double sum = 0.0;
+            for (int k = 0; k < N; k++) {
+                double a_plus_b = d_density_matrix_a[i * N + k] + d_density_matrix_b[i * N + k];
+                sum += a_plus_b * overlap_matrix[k * N + i];
+            }
+            mulliken_population_basis[i] = sum;
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& workq = GPUHandle::syclqueue();
@@ -5237,11 +5899,7 @@ void computeMullikenPopulation_UHF(const real_t *d_density_matrix_a,
 
     // Free the memory for the temporary matrix
     tracked_syclFree(d_mulliken_population);
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+#endif // !GANSU_CPU_ONLY
 }
 
 void computeDensityOverlapMatrix(const real_t* d_density_matrix,
@@ -5745,6 +6403,25 @@ inline void makeIdentityMatrix(sycl::nd_item<1> item_ct1, real_t* d_I, int size)
 }
 
 void computeInverseByDtrsm(real_t* two_center_eris, real_t* two_center_eris_inverse, int num_auxiliary_basis){
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU path ===
+        // two_center_eris holds the Cholesky factor L (row-major, lower triangular).
+        // We want two_center_eris_inverse = L^{-1} (row-major).
+        // Derivation: the GPU does cublasDtrsm in col-major with UPPER fill, which
+        // treats two_center_eris (row-major lower) as col-major upper (= L^T in math).
+        // The result X_cm = (L^T)^{-1} = (L^{-1})^T, so X_rm[i,j] = X_cm[j,i] = L^{-1}[i,j].
+        using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+        Eigen::Map<RowMajorMatrixXd> L(two_center_eris, num_auxiliary_basis, num_auxiliary_basis);
+        Eigen::Map<RowMajorMatrixXd> Linv(two_center_eris_inverse, num_auxiliary_basis, num_auxiliary_basis);
+        Eigen::MatrixXd I = Eigen::MatrixXd::Identity(num_auxiliary_basis, num_auxiliary_basis);
+        Linv = L.triangularView<Eigen::Lower>().solve(I);
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+
+    // === GPU path ===
 //    cublasHandle_t cublasHandle = GPUHandle::cublas();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     size_t max_wg = q_ct1.get_device().get_info<sycl::info::device::max_work_group_size>();
@@ -5795,6 +6472,7 @@ void computeInverseByDtrsm(real_t* two_center_eris, real_t* two_center_eris_inve
         two_center_eris_inverse, num_auxiliary_basis                  
     );
 */
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -7120,6 +7798,13 @@ void printGradientMatrix(const char* label, const double* grad, int num_atoms) {
 // 核座標微分をGPUで実装する前処理(重なり部分の係数Wの計算)
 void compute_W(real_t* d_W_matrix, const real_t* d_coefficient_matrix, const real_t* d_orbital_energies, const int num_basis, const int num_electron)
 {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        compute_W_Matrix_cpu(d_W_matrix, d_coefficient_matrix, d_orbital_energies, num_electron, num_basis);
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
     const int threads_per_block = 128;
     const int blocks = (num_basis*num_basis + threads_per_block - 1) / threads_per_block;
     sycl::queue& workq = GPUHandle::syclqueue();
@@ -7130,6 +7815,7 @@ void compute_W(real_t* d_W_matrix, const real_t* d_coefficient_matrix, const rea
                                     d_orbital_energies, num_electron,
                                     num_basis);
         });
+#endif
 }
 
 
@@ -7145,7 +7831,79 @@ void computeMolucularGradients(
     const real_t *d_coefficient_matrix, const real_t *d_orbital_energies,
     const PrimitiveShell *d_primitive_shells, const real_t *d_boys_grid,
     const real_t *d_cgto_normalization_factors, const int num_atoms,
-    const int num_basis, const int num_electron, const bool verbose) try {
+    const int num_basis, const int num_electron, const bool verbose) 
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU analytic-gradient path ===
+        // We mirror the GPU dispatch but without CUDA streams or cuBLAS:
+        //   - 2-electron grad: enumerate every (s0,s1,s2,s3) shell quartet and
+        //     call Rys_compute_gradients_two_electron_cpu.
+        //   - 1-electron grads: enumerate (s0,s1) and call the overlap/kinetic/
+        //     nuclear CPU launchers.
+        //   - Nuclear repulsion: a single call.
+        //   - Final sum into d_grad_total via Eigen-style add.
+        const int shell_type_count = shell_type_infos.size();
+
+        // Generate shell quadruples (same ordering as GPU path).
+        std::vector<std::tuple<int,int,int,int>> shell_quadruples;
+        for (int a = 0; a < shell_type_count; ++a)
+            for (int b = a; b < shell_type_count; ++b)
+                for (int c = 0; c < shell_type_count; ++c)
+                    for (int d = c; d < shell_type_count; ++d)
+                        if (a < c || (a == c && b <= d))
+                            shell_quadruples.emplace_back(a, b, c, d);
+        std::reverse(shell_quadruples.begin(), shell_quadruples.end());
+
+        // 2-electron gradient over every shell-type quartet.
+        for (const auto& quad : shell_quadruples) {
+            int s0, s1, s2, s3;
+            std::tie(s0, s1, s2, s3) = quad;
+            const ShellTypeInfo ss0 = shell_type_infos[s0];
+            const ShellTypeInfo ss1 = shell_type_infos[s1];
+            const ShellTypeInfo ss2 = shell_type_infos[s2];
+            const ShellTypeInfo ss3 = shell_type_infos[s3];
+            const size_t num_bra = (s0==s1) ? ss0.count*(ss0.count+1)/2 : ss0.count*ss1.count;
+            const size_t num_ket = (s2==s3) ? ss2.count*(ss2.count+1)/2 : ss2.count*ss3.count;
+            const size_t num_braket = ((s0==s2)&&(s1==s3)) ? num_bra*(num_bra+1)/2 : num_bra*num_ket;
+            Rys_compute_gradients_two_electron_cpu(
+                d_grad_G, d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                ss0, ss1, ss2, ss3, num_braket, num_basis, d_boys_grid);
+        }
+
+        // 1-electron gradients (overlap, kinetic, nuclear) over every shell-type pair.
+        for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
+            for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
+                const ShellTypeInfo ss0 = shell_type_infos[s0];
+                const ShellTypeInfo ss1 = shell_type_infos[s1];
+                const size_t num_pairs = (s0==s1) ? (size_t)ss0.count*(ss0.count+1)/2 : (size_t)ss0.count*ss1.count;
+                compute_gradients_overlap_cpu(
+                    d_grad_S, d_W_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_kinetic_cpu(
+                    d_grad_K, d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_nuclear_cpu(
+                    d_grad_V, d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                    d_atoms, num_atoms, num_basis, ss0, ss1, num_pairs, d_boys_grid);
+            }
+        }
+
+        // Nuclear repulsion gradient (just A-A pairs, no streams).
+        compute_nuclear_repulsion_gradient_cpu(d_grad_N, d_atoms, num_atoms);
+
+        // Total = N + S + K + V + G  (host accumulate, no cuBLAS).
+        const int n3 = 3 * num_atoms;
+        for (int i = 0; i < n3; i++) {
+            d_grad_total[i] = d_grad_N[i] + d_grad_S[i] + d_grad_K[i]
+                            + d_grad_V[i] + d_grad_G[i];
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+#endif
+
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
     sycl::queue& workq = GPUHandle::syclqueue();
     // block size, thread sizeの指定
@@ -7276,11 +8034,6 @@ void computeMolucularGradients(
     oneapi::mkl::blas::column_major::axpy( workq, 3*num_atoms, alpha, d_grad_G, 1, d_grad_total, 1);
     workq.wait();
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 
 // エネルギー微分を計算する関数
@@ -7290,17 +8043,11 @@ std::vector<double> computeEnergyGradient_RHF(const std::vector<ShellTypeInfo>& 
                                 const int num_atoms, const int num_basis, const int num_electron, const bool verbose)
 {
     sycl::queue& workq = GPUHandle::syclqueue();
-    // メモリサイズ
-    const int n = 3*num_atoms; // 配列のサイズ
+    const int n = 3*num_atoms;
     const size_t wmat_bytes = num_basis * num_basis * sizeof(real_t);
-    const size_t gradients_bytes = n * sizeof(double);  // dx, dy, dz の計算結果を1次元配列に格納
+    const size_t gradients_bytes = n * sizeof(double);
 
-    // CPU側のメモリ確保
-    double* grad_total = nullptr;
-
-    grad_total = sycl::malloc_host<double>(3 * num_atoms, workq);
-
-    // GPU側のメモリ確保
+    // Working buffers (host or device depending on gpu_available()).
     real_t* d_W_matrix = nullptr;
     double* d_grad_N = nullptr;
     double* d_grad_S = nullptr;
@@ -7309,15 +8056,14 @@ std::vector<double> computeEnergyGradient_RHF(const std::vector<ShellTypeInfo>& 
     double* d_grad_G = nullptr;
     double* d_grad_total = nullptr;
 
-    d_W_matrix   = sycl::malloc_device<real_t>(num_basis * num_basis, workq);
-    d_grad_N     = sycl::malloc_device<double>(3 * num_atoms, workq);
-    d_grad_S     = sycl::malloc_device<double>(3 * num_atoms, workq);
-    d_grad_K     = sycl::malloc_device<double>(3 * num_atoms, workq);
-    d_grad_V     = sycl::malloc_device<double>(3 * num_atoms, workq);
-    d_grad_G     = sycl::malloc_device<double>(3 * num_atoms, workq);
-    d_grad_total = sycl::malloc_device<double>(3 * num_atoms, workq);
+    d_W_matrix   = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
+    d_grad_N     = tracked_syclMalloc<double>(3 * num_atoms, workq);
+    d_grad_S     = tracked_syclMalloc<double>(3 * num_atoms, workq);
+    d_grad_K     = tracked_syclMalloc<double>(3 * num_atoms, workq);
+    d_grad_V     = tracked_syclMalloc<double>(3 * num_atoms, workq);
+    d_grad_G     = tracked_syclMalloc<double>(3 * num_atoms, workq);
+    d_grad_total = tracked_syclMalloc<double>(3 * num_atoms, workq);
 
-    // GPUメモリの初期化
     workq.memset(d_W_matrix, 0, wmat_bytes);
     workq.memset(d_grad_N, 0, gradients_bytes);
     workq.memset(d_grad_S, 0, gradients_bytes);
@@ -7327,38 +8073,42 @@ std::vector<double> computeEnergyGradient_RHF(const std::vector<ShellTypeInfo>& 
     workq.memset(d_grad_total, 0, gradients_bytes);
 
     workq.wait();
+#ifndef GANSU_CPU_ONLY
+    if (gpu_available()) {
+        // GPU only: bump device stack so the recursive Et helpers fit.
+        size_t stackSize = 64 * 1024;
+//        cudaDeviceSetLimit(cudaLimitStackSize, stackSize);
+    }
+#endif
 
-    // コールスタックのサイズを増加
-//    size_t stackSize = 64 * 1024;
-//    cudaDeviceSetLimit(cudaLimitStackSize, stackSize);
-
-    // 重なりの係数Wの計算
+    // Overlap weighting matrix (W) precomputation — branches inside on gpu_available().
     compute_W(d_W_matrix, d_coefficient_matrix, d_orbital_energies, num_basis, num_electron);
 
-    // 各分子積分の微分を同時に計算
+    // 1- and 2-electron gradient — branches inside on gpu_available().
     computeMolucularGradients(d_grad_total, d_grad_N, d_grad_S, d_grad_K, d_grad_V, d_grad_G, d_W_matrix,
                               shell_type_infos, shell_pair_type_infos, d_atoms,
                               d_density_matrix, d_coefficient_matrix, d_orbital_energies, d_primitive_shells,
                               d_boys_grid, d_cgto_normalization_factors, num_atoms, num_basis, num_electron, verbose);
 
-                              
+/*                              
     // CPU側へ結果コピー
     workq.memcpy(grad_total, d_grad_total, gradients_bytes).wait();
 
     // ---- std::vector に詰め替え ----
     std::vector<double> gradient(grad_total, grad_total + n);
+*/
+    // Copy back into a std::vector.  In CPU mode this is a memcpy via the
+    // gansu_memcpy stub; in GPU mode it's a real DeviceToHost copy.
+    std::vector<double> gradient(n);
+    workq.memcpy(gradient.data(), d_grad_total, gradients_bytes).wait();
 
-    // GPUメモリの解放
-    sycl::free(d_W_matrix, workq);
-    sycl::free(d_grad_N, workq);
-    sycl::free(d_grad_S, workq);
-    sycl::free(d_grad_K, workq);
-    sycl::free(d_grad_V, workq);
-    sycl::free(d_grad_G, workq);
-    sycl::free(d_grad_total, workq);
-
-    // CPUメモリの解放
-    sycl::free(grad_total, workq);
+    tracked_syclFree(d_W_matrix);
+    tracked_syclFree(d_grad_N);
+    tracked_syclFree(d_grad_S);
+    tracked_syclFree(d_grad_K);
+    tracked_syclFree(d_grad_V);
+    tracked_syclFree(d_grad_G);
+    tracked_syclFree(d_grad_total);
 
     return gradient;
 }
@@ -7375,6 +8125,75 @@ std::vector<double> computeEnergyGradient_general(
     const int n = 3 * num_atoms;
     const size_t gradients_bytes = n * sizeof(double);
 
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU analytic-gradient path (separated densities, optional 4-index 2-PDM) ===
+        std::vector<double> grad_N(n, 0.0), grad_S(n, 0.0), grad_K(n, 0.0),
+                            grad_V(n, 0.0), grad_G(n, 0.0);
+        const int shell_type_count = shell_type_infos.size();
+
+        // Shell quadruples in the same canonical order as the GPU path.
+        std::vector<std::tuple<int,int,int,int>> shell_quadruples;
+        for (int a = 0; a < shell_type_count; ++a)
+            for (int b = a; b < shell_type_count; ++b)
+                for (int c = 0; c < shell_type_count; ++c)
+                    for (int d = c; d < shell_type_count; ++d)
+                        if (a < c || (a == c && b <= d))
+                            shell_quadruples.emplace_back(a, b, c, d);
+        std::reverse(shell_quadruples.begin(), shell_quadruples.end());
+
+        // 2-electron derivative — pick 2pdm or plain RHF flavour.
+        for (const auto& quad : shell_quadruples) {
+            int s0, s1, s2, s3;
+            std::tie(s0, s1, s2, s3) = quad;
+            const ShellTypeInfo ss0 = shell_type_infos[s0];
+            const ShellTypeInfo ss1 = shell_type_infos[s1];
+            const ShellTypeInfo ss2 = shell_type_infos[s2];
+            const ShellTypeInfo ss3 = shell_type_infos[s3];
+            const size_t num_bra = (s0==s1) ? ss0.count*(ss0.count+1)/2 : ss0.count*ss1.count;
+            const size_t num_ket = (s2==s3) ? ss2.count*(ss2.count+1)/2 : ss2.count*ss3.count;
+            const size_t num_braket = ((s0==s2)&&(s1==s3)) ? num_bra*(num_bra+1)/2 : num_bra*num_ket;
+            if (d_gamma_4idx != nullptr) {
+                Rys_compute_gradients_two_electron_2pdm_cpu(
+                    grad_G.data(), d_density_2el, d_primitive_shells, d_cgto_normalization_factors,
+                    ss0, ss1, ss2, ss3, num_braket, num_basis, d_boys_grid, d_gamma_4idx);
+            } else {
+                Rys_compute_gradients_two_electron_cpu(
+                    grad_G.data(), d_density_2el, d_primitive_shells, d_cgto_normalization_factors,
+                    ss0, ss1, ss2, ss3, num_braket, num_basis, d_boys_grid);
+            }
+        }
+
+        // 1-electron derivatives.
+        for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
+            for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
+                const ShellTypeInfo ss0 = shell_type_infos[s0];
+                const ShellTypeInfo ss1 = shell_type_infos[s1];
+                const size_t num_pairs = (s0==s1) ? (size_t)ss0.count*(ss0.count+1)/2 : (size_t)ss0.count*ss1.count;
+                compute_gradients_overlap_cpu(
+                    grad_S.data(), d_W_matrix_ext, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_kinetic_cpu(
+                    grad_K.data(), d_density_1el, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_nuclear_cpu(
+                    grad_V.data(), d_density_1el, d_primitive_shells, d_cgto_normalization_factors,
+                    d_atoms, num_atoms, num_basis, ss0, ss1, num_pairs, d_boys_grid);
+            }
+        }
+
+        compute_nuclear_repulsion_gradient_cpu(grad_N.data(), d_atoms, num_atoms);
+
+        std::vector<double> total(n);
+        for (int i = 0; i < n; i++) {
+            total[i] = grad_N[i] + grad_S[i] + grad_K[i] + grad_V[i] + grad_G[i];
+        }
+        return total;
+#ifndef GANSU_CPU_ONLY
+    }
+#endif
+ 
     double* grad_total = sycl::malloc_host<double>(n, workq);
 
     double* d_grad_N     = sycl::malloc_device<double>(n, workq);
@@ -7542,6 +8361,66 @@ void computeMolucularGradients_UHF(
     const real_t *d_cgto_normalization_factors,
     const int num_atoms, const int num_basis, const bool verbose)
 {
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU analytic-gradient path (UHF) ===
+        const int shell_type_count = shell_type_infos.size();
+
+        std::vector<std::tuple<int,int,int,int>> shell_quadruples;
+        for (int a = 0; a < shell_type_count; ++a)
+            for (int b = a; b < shell_type_count; ++b)
+                for (int c = 0; c < shell_type_count; ++c)
+                    for (int d = c; d < shell_type_count; ++d)
+                        if (a < c || (a == c && b <= d))
+                            shell_quadruples.emplace_back(a, b, c, d);
+        std::reverse(shell_quadruples.begin(), shell_quadruples.end());
+
+        for (const auto& quad : shell_quadruples) {
+            int s0, s1, s2, s3;
+            std::tie(s0, s1, s2, s3) = quad;
+            const ShellTypeInfo ss0 = shell_type_infos[s0];
+            const ShellTypeInfo ss1 = shell_type_infos[s1];
+            const ShellTypeInfo ss2 = shell_type_infos[s2];
+            const ShellTypeInfo ss3 = shell_type_infos[s3];
+            const size_t num_bra = (s0==s1) ? ss0.count*(ss0.count+1)/2 : ss0.count*ss1.count;
+            const size_t num_ket = (s2==s3) ? ss2.count*(ss2.count+1)/2 : ss2.count*ss3.count;
+            const size_t num_braket = ((s0==s2)&&(s1==s3)) ? num_bra*(num_bra+1)/2 : num_bra*num_ket;
+            Rys_compute_gradients_two_electron_uhf_cpu(
+                d_grad_G, d_density_matrix_a, d_density_matrix_b,
+                d_primitive_shells, d_cgto_normalization_factors,
+                ss0, ss1, ss2, ss3, num_braket, num_basis, d_boys_grid);
+        }
+
+        for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
+            for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
+                const ShellTypeInfo ss0 = shell_type_infos[s0];
+                const ShellTypeInfo ss1 = shell_type_infos[s1];
+                const size_t num_pairs = (s0==s1) ? (size_t)ss0.count*(ss0.count+1)/2 : (size_t)ss0.count*ss1.count;
+                compute_gradients_overlap_cpu(
+                    d_grad_S, d_W_total, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_kinetic_cpu(
+                    d_grad_K, d_D_total, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, ss0, ss1, num_pairs);
+                compute_gradients_nuclear_cpu(
+                    d_grad_V, d_D_total, d_primitive_shells, d_cgto_normalization_factors,
+                    d_atoms, num_atoms, num_basis, ss0, ss1, num_pairs, d_boys_grid);
+            }
+        }
+
+        compute_nuclear_repulsion_gradient_cpu(d_grad_N, d_atoms, num_atoms);
+
+        const int n3 = 3 * num_atoms;
+        for (int i = 0; i < n3; i++) {
+            d_grad_total[i] = d_grad_N[i] + d_grad_S[i] + d_grad_K[i]
+                            + d_grad_V[i] + d_grad_G[i];
+        }
+        return;
+#ifndef GANSU_CPU_ONLY
+    }
+#endif
+
     sycl::queue &workq = GPUHandle::syclqueue();
 
     const int threads_per_block = 128;
@@ -7751,21 +8630,22 @@ std::vector<double> computeEnergyGradient_UHF(
     const size_t mat_elems       = static_cast<size_t>(num_basis) * num_basis;
     const size_t mat_bytes       = mat_elems * sizeof(real_t);
     const size_t gradients_bytes = static_cast<size_t>(n) * sizeof(double);
-
+/*
     // CPU pinned
     double* grad_total = sycl::malloc_host<double>(n, workq);
-
+*/
     // GPU
-    real_t* d_W_a      = sycl::malloc_device<real_t>(mat_elems, workq);
-    real_t* d_W_b      = sycl::malloc_device<real_t>(mat_elems, workq);
-    real_t* d_W_total  = sycl::malloc_device<real_t>(mat_elems, workq);
-    real_t* d_D_total  = sycl::malloc_device<real_t>(mat_elems, workq);
-    double* d_grad_N   = sycl::malloc_device<double>(n, workq);
-    double* d_grad_S   = sycl::malloc_device<double>(n, workq);
-    double* d_grad_K   = sycl::malloc_device<double>(n, workq);
-    double* d_grad_V   = sycl::malloc_device<double>(n, workq);
-    double* d_grad_G   = sycl::malloc_device<double>(n, workq);
-    double* d_grad_tot = sycl::malloc_device<double>(n, workq);
+    // Working buffers (host or device depending on gpu_available()).
+    real_t* d_W_a      = tracked_syclMalloc<real_t>(mat_elems, workq);
+    real_t* d_W_b      = tracked_syclMalloc<real_t>(mat_elems, workq);
+    real_t* d_W_total  = tracked_syclMalloc<real_t>(mat_elems, workq);
+    real_t* d_D_total  = tracked_syclMalloc<real_t>(mat_elems, workq);
+    double* d_grad_N   = tracked_syclMalloc<double>(n, workq);
+    double* d_grad_S   = tracked_syclMalloc<double>(n, workq);
+    double* d_grad_K   = tracked_syclMalloc<double>(n, workq);
+    double* d_grad_V   = tracked_syclMalloc<double>(n, workq);
+    double* d_grad_G   = tracked_syclMalloc<double>(n, workq);
+    double* d_grad_total = tracked_syclMalloc<double>(n, workq);
 
     workq.memset(d_W_a,     0, mat_bytes);
     workq.memset(d_W_b,     0, mat_bytes);
@@ -7776,55 +8656,71 @@ std::vector<double> computeEnergyGradient_UHF(
     workq.memset(d_grad_K,  0, gradients_bytes);
     workq.memset(d_grad_V,  0, gradients_bytes);
     workq.memset(d_grad_G,  0, gradients_bytes);
-    workq.memset(d_grad_tot,0, gradients_bytes);
+    workq.memset(d_grad_total,0, gradients_bytes);
     workq.wait();
 
-    // D_total = Da + Db
-    workq.memcpy(d_D_total, d_density_matrix_a, mat_bytes).wait();
-    workq.parallel_for(sycl::range<1>(mat_elems), [=](sycl::id<1> idx) {
-        auto i = idx[0];
-        d_D_total[i] += d_density_matrix_b[i];
-    });
+    // D_total = Da + Db.  cublas on GPU, plain loop on CPU.
+#ifndef GANSU_CPU_ONLY
+    if (gpu_available()) {
+        workq.memcpy(d_D_total, d_density_matrix_a, mat_bytes).wait();
+        workq.parallel_for(sycl::range<1>(mat_elems), [=](sycl::id<1> idx) {
+            auto i = idx[0];
+            d_D_total[i] += d_density_matrix_b[i];
+        });
+    } else
+#endif
+    {
+        const size_t N2 = (size_t)num_basis * num_basis;
+        for (size_t k = 0; k < N2; k++) {
+            d_D_total[k] = d_density_matrix_a[k] + d_density_matrix_b[k];
+        }
+    }
 
-    // W_a, W_b
-    compute_W(d_W_a, d_coefficient_matrix_a, d_orbital_energies_a,
-              num_basis, 2 * num_alpha);
-    compute_W(d_W_b, d_coefficient_matrix_b, d_orbital_energies_b,
-              num_basis, 2 * num_beta);
+    // W_a, W_b — branches inside compute_W on gpu_available().
+    compute_W(d_W_a, d_coefficient_matrix_a, d_orbital_energies_a, num_basis, 2 * num_alpha);
+    compute_W(d_W_b, d_coefficient_matrix_b, d_orbital_energies_b, num_basis, 2 * num_beta);
 
-    // W_total = 0.5 * W_a + 0.5 * W_b
-    workq.memcpy(d_W_total, d_W_a, mat_bytes).wait();
-    workq.parallel_for(sycl::range<1>(mat_elems), [=](sycl::id<1> idx) {
-        auto i = idx[0];
-        d_W_total[i] = static_cast<real_t>(0.5) * d_W_total[i]
-                     + static_cast<real_t>(0.5) * d_W_b[i];
-    });
+    // W_total = 0.5 * (W_a + W_b).
+#ifndef GANSU_CPU_ONLY
+    if (gpu_available()) {
+        workq.memcpy(d_W_total, d_W_a, mat_bytes).wait();
+        workq.parallel_for(sycl::range<1>(mat_elems), [=](sycl::id<1> idx) {
+            auto i = idx[0];
+            d_W_total[i] = static_cast<real_t>(0.5) * d_W_total[i]
+                         + static_cast<real_t>(0.5) * d_W_b[i];
+        });
+    } else
+#endif
+    {
+        const size_t N2 = (size_t)num_basis * num_basis;
+        for (size_t k = 0; k < N2; k++) {
+            d_W_total[k] = 0.5 * (d_W_a[k] + d_W_b[k]);
+        }
+    }
 
-    // 勾配計算
+    // 各分子積分の微分を同時に計算 — branches inside on gpu_available().
     computeMolucularGradients_UHF(
-        d_grad_tot, d_grad_N, d_grad_S, d_grad_K, d_grad_V, d_grad_G,
+        d_grad_total, d_grad_N, d_grad_S, d_grad_K, d_grad_V, d_grad_G,
         d_W_total, d_D_total,
         shell_type_infos, shell_pair_type_infos, d_atoms,
         d_density_matrix_a, d_density_matrix_b,
         d_primitive_shells, d_boys_grid, d_cgto_normalization_factors,
         num_atoms, num_basis, verbose);
 
-    // ホストへコピー
-    workq.memcpy(grad_total, d_grad_tot, gradients_bytes).wait();
-    std::vector<double> gradient(grad_total, grad_total + n);
+    std::vector<double> gradient(n);
+    workq.memcpy(gradient.data(), d_grad_total, gradients_bytes).wait();
 
     // free
-    sycl::free(d_W_a,     workq);
-    sycl::free(d_W_b,     workq);
-    sycl::free(d_W_total, workq);
-    sycl::free(d_D_total, workq);
-    sycl::free(d_grad_N,  workq);
-    sycl::free(d_grad_S,  workq);
-    sycl::free(d_grad_K,  workq);
-    sycl::free(d_grad_V,  workq);
-    sycl::free(d_grad_G,  workq);
-    sycl::free(d_grad_tot,workq);
-    sycl::free(grad_total,workq);
+    tracked_syclFree(d_W_a);
+    tracked_syclFree(d_W_b);
+    tracked_syclFree(d_W_total);
+    tracked_syclFree(d_D_total);
+    tracked_syclFree(d_grad_N);
+    tracked_syclFree(d_grad_S);
+    tracked_syclFree(d_grad_K);
+    tracked_syclFree(d_grad_V);
+    tracked_syclFree(d_grad_G);
+    tracked_syclFree(d_grad_total);
 
     return gradient;
 }
@@ -8291,16 +9187,76 @@ std::vector<double> computeSkeletonHessian_RHF(
     int num_atoms, int num_basis, int num_electron, bool verbose)
 {
     const int ndim = 3 * num_atoms;
+
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) {
+#endif
+        // === CPU analytic Hessian ===
+        std::vector<double> hessian(ndim * ndim, 0.0);
+        const int shell_type_count = shell_type_infos.size();
+
+        // W matrix
+        const size_t wmat_bytes = num_basis * num_basis * sizeof(real_t);
+        std::vector<real_t> W(num_basis * num_basis, 0.0);
+        compute_W_Matrix_cpu(W.data(), d_coefficient_matrix, d_orbital_energies, num_electron, num_basis);
+
+        // Shell quadruples (2-electron)
+        std::vector<std::tuple<int,int,int,int>> shell_quadruples;
+        for (int a = 0; a < shell_type_count; ++a)
+            for (int b = a; b < shell_type_count; ++b)
+                for (int c = 0; c < shell_type_count; ++c)
+                    for (int d = c; d < shell_type_count; ++d)
+                        if (a < c || (a == c && b <= d))
+                            shell_quadruples.emplace_back(a, b, c, d);
+        std::reverse(shell_quadruples.begin(), shell_quadruples.end());
+
+        for (const auto& quad : shell_quadruples) {
+            int s0, s1, s2, s3;
+            std::tie(s0, s1, s2, s3) = quad;
+            const ShellTypeInfo ss0 = shell_type_infos[s0], ss1 = shell_type_infos[s1];
+            const ShellTypeInfo ss2 = shell_type_infos[s2], ss3 = shell_type_infos[s3];
+            const size_t num_bra = (s0==s1) ? ss0.count*(ss0.count+1)/2 : ss0.count*ss1.count;
+            const size_t num_ket = (s2==s3) ? ss2.count*(ss2.count+1)/2 : ss2.count*ss3.count;
+            const size_t num_braket = ((s0==s2)&&(s1==s3)) ? num_bra*(num_bra+1)/2 : num_bra*num_ket;
+            Rys_compute_hessian_two_electron_cpu(
+                hessian.data(), d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                ss0, ss1, ss2, ss3, num_braket, num_basis, num_atoms, d_boys_grid);
+        }
+
+        // 1-electron Hessian
+        for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
+            for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
+                const ShellTypeInfo ss0 = shell_type_infos[s0], ss1 = shell_type_infos[s1];
+                const size_t num_pairs = (s0==s1) ? (size_t)ss0.count*(ss0.count+1)/2 : (size_t)ss0.count*ss1.count;
+                compute_hessian_overlap_cpu(
+                    hessian.data(), W.data(), d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, num_atoms, ss0, ss1, num_pairs);
+                compute_hessian_kinetic_cpu(
+                    hessian.data(), d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                    num_basis, num_atoms, ss0, ss1, num_pairs);
+                compute_hessian_nuclear_attraction_cpu(
+                    hessian.data(), d_density_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                    d_atoms, num_basis, num_atoms, ss0, ss1, num_pairs, d_boys_grid);
+            }
+        }
+
+        // Nuclear repulsion Hessian
+        compute_hessian_nuclear_repulsion_cpu(hessian.data(), d_atoms, num_atoms);
+
+        return hessian;
+#ifndef GANSU_CPU_ONLY
+    }
+#endif
+
+    // === GPU path ===
     const size_t hess_bytes = ndim * ndim * sizeof(double);
     const int threads_per_block = 128;
     const int shell_type_count = shell_type_infos.size();
     sycl::queue& workq = GPUHandle::syclqueue();
 
-    // Allocate Hessian on GPU
     double* d_hessian = static_cast<double*>(sycl::malloc_device(hess_bytes, workq));
     workq.memset(d_hessian, 0, hess_bytes).wait();
 
-    // W matrix for overlap Hessian
     real_t* d_W_matrix = static_cast<real_t*>(
         sycl::malloc_device(num_basis * (size_t)num_basis * sizeof(real_t), workq));
     workq.memset(d_W_matrix, 0, num_basis * (size_t)num_basis * sizeof(real_t)).wait();

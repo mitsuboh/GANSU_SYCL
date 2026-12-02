@@ -2,9 +2,9 @@
  * GANSU: GPU Accelerated Numerical Simulation Utility
  * COO (Coordinate sparse) versions of int2e kernels.
  */
-#define DPCT_PROFILING_ENABLED
+//#define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
+//#include <dpct/dpct.hpp>
 #include <cstdio>
 #include <cstdint>
 #include "boys.hpp"
@@ -152,9 +152,9 @@ void ssss_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
             calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 0,
                       0, 0, 0, 0, 0, 0, 0, 0, 0) *
-            2.0 * dpct::pow(M_PI, 2.5) /
+            2.0 * std::pow(M_PI, 2.5) /
             ((a.exponent + b.exponent) * (c.exponent + d.exponent) *
-             dpct::pow(a.exponent + b.exponent + c.exponent + d.exponent,
+             std::pow(a.exponent + b.exponent + c.exponent + d.exponent,
                        0.5)) *
             sycl::exp(-(a.exponent * b.exponent) *
                           ((a.coordinate.x - b.coordinate.x) *
@@ -205,7 +205,7 @@ void sssp_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
         calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 0, 0, 0,
                   0, 0, 0, 0, 1, 0, 0) *
-        2.0 * dpct::pow(M_PI, 2.5) / (p * q * dpct::pow(p + q, 0.5)) *
+        2.0 * std::pow(M_PI, 2.5) / (p * q * std::pow(p + q, 0.5)) *
         sycl::exp(-(a.exponent * b.exponent) *
                       ((a.coordinate.x - b.coordinate.x) *
                            (a.coordinate.x - b.coordinate.x) +
@@ -264,7 +264,7 @@ void sspp_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
         calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 0, 0, 0,
                   0, 1, 0, 0, 1, 0, 0) *
-        2.0 * dpct::pow(M_PI, 2.5) / (p * q * dpct::pow(p + q, 0.5)) *
+        2.0 * std::pow(M_PI, 2.5) / (p * q * std::pow(p + q, 0.5)) *
         sycl::exp(-(a.exponent * b.exponent) *
                       ((a.coordinate.x - b.coordinate.x) *
                            (a.coordinate.x - b.coordinate.x) +
@@ -357,7 +357,7 @@ void spsp_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
         calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 0, 1, 0,
                   0, 0, 0, 0, 1, 0, 0) *
-        2.0 * dpct::pow(M_PI, 2.5) / (p * q * dpct::pow(p + q, 0.5)) *
+        2.0 * std::pow(M_PI, 2.5) / (p * q * std::pow(p + q, 0.5)) *
         sycl::exp(-(a.exponent * b.exponent) *
                       ((a.coordinate.x - b.coordinate.x) *
                            (a.coordinate.x - b.coordinate.x) +
@@ -451,7 +451,7 @@ void sppp_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
         calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 0, 1, 0,
                   0, 1, 0, 0, 1, 0, 0) *
-        2.0 * dpct::pow(M_PI, 2.5) / (p * q * dpct::pow(p + q, 0.5)) *
+        2.0 * std::pow(M_PI, 2.5) / (p * q * std::pow(p + q, 0.5)) *
         sycl::exp(-(a.exponent * b.exponent) *
                       ((a.coordinate.x - b.coordinate.x) *
                            (a.coordinate.x - b.coordinate.x) +
@@ -680,7 +680,7 @@ void pppp_hash_func(unsigned long long* coo_keys, double* coo_values, size_t cap
         a.coefficient * b.coefficient * c.coefficient * d.coefficient *
         calcNorms(a.exponent, b.exponent, c.exponent, d.exponent, 0, 0, 1, 0, 0,
                   1, 0, 0, 1, 0, 0, 1) *
-        2.0 * dpct::pow(M_PI, 2.5) / (p * q * dpct::pow(p + q, 0.5)) *
+        2.0 * std::pow(M_PI, 2.5) / (p * q * std::pow(p + q, 0.5)) *
         sycl::exp(-(a.exponent * b.exponent) *
                       ((a.coordinate.x - b.coordinate.x) *
                            (a.coordinate.x - b.coordinate.x) +

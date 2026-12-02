@@ -891,12 +891,15 @@ public:
     ~ERI_Stored_RHF() = default; ///< destructor
 
     real_t compute_mp2_energy() override;
+    real_t compute_scs_mp2_energy() override;
+    real_t compute_sos_mp2_energy() override;
     void compute_mp2_effective_densities(real_t* d_P_eff, real_t* d_W_eff, real_t* d_Gamma_eff, real_t* d_P_2el) override;
     real_t compute_mp3_energy() override;
     real_t compute_mp4_energy() override;
     real_t compute_cc2_energy() override;
     real_t compute_ccsd_energy() override;
     real_t compute_ccsd_t_energy() override;
+    void compute_ccsd_density() override;
     real_t compute_fci_energy() override;
     void compute_cis(int n_states) override;
     void compute_adc2(int n_states) override;
@@ -954,7 +957,14 @@ public:
     ~ERI_RI_RHF() = default; ///< destructor
 
     real_t compute_mp2_energy() override;
+    real_t compute_scs_mp2_energy() override;
+    real_t compute_sos_mp2_energy() override;
+    real_t compute_lt_mp2_energy() override;
+    real_t compute_lt_sos_mp2_energy() override;
     real_t compute_mp3_energy() override;
+
+private:
+    real_t* build_B_ia();  // Helper: build B_ia^P on device
     real_t compute_mp4_energy() override;
     real_t compute_cc2_energy() override;
     real_t compute_ccsd_energy() override;
@@ -1066,25 +1076,18 @@ public:
         const real_t schwarz_screening_threshold = rhf_.get_schwarz_screening_threshold();
         const int verbose = rhf_.get_verbose();
 
-        //gpu::computeFockMatrix_Direct_RHF(
-        //    density_matrix.device_ptr(),
-        //    core_hamiltonian_matrix.device_ptr(),
-        //    shell_type_infos,
-        //    shell_pair_type_infos,
-        //    primitive_shells.device_ptr(),
-        //    primitive_shell_pair_indices.device_ptr(),
-        //    cgto_normalization_factors.device_ptr(),
-        //    boys_grid.device_ptr(),
-        //    schwarz_upper_bound_factors.device_ptr(),
-        //    schwarz_screening_threshold,
-        //    fock_matrix.device_ptr(),
-        //    num_basis_,
-        //    global_counters_,
-        //    min_skipped_columns_,
-        //    fock_matrix_replicas_,
-        //    num_fock_replicas_,
-        //    verbose
-        //);
+        // === CPU path: use the cached 4D ERI tensor built in precomputation()
+        // and the stored-ERI Fock construction (which has a CPU implementation).
+        if (!gpu::gpu_available()) {
+            gpu::computeFockMatrix_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                get_eri_matrix_device(),
+                fock_matrix.device_ptr(),
+                num_basis_);
+            return;
+        }
+
         gpu::computeFockMatrix_Direct_RHF(
             density_matrix.device_ptr(),
             density_matrix_diff_.device_ptr(),
@@ -1154,12 +1157,25 @@ public:
         DeviceHostMatrix<real_t>& fock_matrix = rhf_.get_fock_matrix();
         const int verbose = rhf_.get_verbose();
 
+        // === CPU path: use the cached 4D ERI tensor built in precomputation().
+        if (!gpu::gpu_available()) {
+            gpu::computeFockMatrix_RHF(
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                d_eri_cpu_tensor_,
+                fock_matrix.device_ptr(),
+                num_basis_);
+            return;
+        }
+
         if (hash_fock_method_ == HashFockMethod::Compact) {
             gpu::computeFockMatrix_Hash_RHF(
                 density_matrix.device_ptr(),
                 core_hamiltonian_matrix.device_ptr(),
                 d_coo_keys_, d_coo_values_, num_entries_,
                 fock_matrix.device_ptr(), num_basis_, verbose);
+//Ikei DEBUG
+/*
         } else if (hash_fock_method_ == HashFockMethod::Indexed) {
             gpu::computeFockMatrix_Hash_Indexed_RHF(
                 density_matrix.device_ptr(),
@@ -1167,6 +1183,7 @@ public:
                 d_hash_keys_, d_hash_values_,
                 d_nonzero_indices_, num_nonzero_,
                 fock_matrix.device_ptr(), num_basis_, verbose);
+*/
         } else {
             gpu::computeFockMatrix_Hash_FullScan_RHF(
                 density_matrix.device_ptr(),
@@ -1227,10 +1244,37 @@ public:
         const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
 
         const DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
-
         const int num_electrons = rhf_.get_num_electrons();
+        sycl::queue& workq = gpu::GPUHandle::syclqueue();
 
+        // === CPU path: reuse the RI_RHF coefficient-matrix Fock builder
+        // using the cached intermediate_matrix_B_cpu_ built during precomputation().
+        if (!gpu::gpu_available()) {
+            const int num_occ = num_electrons / 2;
+            // Scratch buffers (host, calloc'd).
+            const size_t nao2 = (size_t)num_basis_ * num_basis_;
+            real_t* d_J = tracked_syclMalloc<real_t>(nao2, workq);
+            real_t* d_K = tracked_syclMalloc<real_t>(nao2, workq);
+            real_t* d_W = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ ,workq);
+            real_t* d_X = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * num_basis_ * num_occ, workq);
+            real_t* d_X_packed = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * num_basis_ * num_occ, workq);
 
+            gpu::computeFockMatrix_RI_RHF_with_coefficient_matrix(
+                coefficient_matrix.device_ptr(),
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                intermediate_matrix_B_cpu_.device_ptr(),
+                fock_matrix.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_occ,
+                d_J, d_K, d_W, d_X, d_X_packed);
+
+            tracked_syclFree(d_J);
+            tracked_syclFree(d_K);
+            tracked_syclFree(d_W);
+            tracked_syclFree(d_X);
+            tracked_syclFree(d_X_packed);
+            return;
+        }
 
         if(rhf_.get_hasMatrixC() == false){
             gpu::computeInitialFockMatrix_RI_Direct_RHF(
@@ -1302,6 +1346,33 @@ public:
         const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
         const DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
         const int num_occ = rhf_.get_num_electrons() / 2;
+        sycl::queue& workq = gpu::GPUHandle::syclqueue();
+
+        // === CPU path: use the cached B matrix (same approach as ERI_RI_Direct_RHF)
+        if (!gpu::gpu_available()) {
+            const size_t nao2 = (size_t)num_basis_ * num_basis_;
+            real_t* d_J = tracked_syclMalloc<real_t>(nao2, workq);
+            real_t* d_K = tracked_syclMalloc<real_t>(nao2, workq);
+            real_t* d_W = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_, workq);
+            real_t* d_X = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * num_basis_ * num_occ, workq);
+            real_t* d_X_packed = tracked_syclMalloc<real_t>((size_t)num_auxiliary_basis_ * num_basis_ * num_occ, workq);
+
+            gpu::computeFockMatrix_RI_RHF_with_coefficient_matrix(
+                coefficient_matrix.device_ptr(),
+                density_matrix.device_ptr(),
+                core_hamiltonian_matrix.device_ptr(),
+                intermediate_matrix_B_cpu_.device_ptr(),
+                fock_matrix.device_ptr(),
+                num_basis_, num_auxiliary_basis_, num_occ,
+                d_J, d_K, d_W, d_X, d_X_packed);
+
+            tracked_syclFree(d_J);
+            tracked_syclFree(d_K);
+            tracked_syclFree(d_W);
+            tracked_syclFree(d_X);
+            tracked_syclFree(d_X_packed);
+            return;
+        }
 
         gpu::computeFockMatrix_RI_Direct_v2(
             density_matrix.device_ptr(), coefficient_matrix.device_ptr(),
@@ -1342,7 +1413,8 @@ public:
     real_t compute_mp2_energy() override;
 
     bool supports_post_hf_method(PostHFMethod method) const override {
-        return method == PostHFMethod::None || method == PostHFMethod::MP2;
+        return method == PostHFMethod::None || method == PostHFMethod::MP2
+            || method == PostHFMethod::SCS_MP2 || method == PostHFMethod::SOS_MP2;
     }
 
 protected:

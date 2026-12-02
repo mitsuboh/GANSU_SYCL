@@ -3,23 +3,24 @@
  * Hash RI: 3-center ERIs stored in COO format for reuse across SCF iterations.
  */
 
-#define DPCT_PROFILING_ENABLED
+//#define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-#include <dpct/dpct.hpp>
+#include <oneapi/mkl.hpp>
+//#include <dpct/dpct.hpp>
 #include "rhf.hpp"
 #include "device_host_memory.hpp"
 #include "int3c2e.hpp"
 #include <iomanip>
 #include <cmath>
 
-#include <dpct/blas_utils.hpp>
+//#include <dpct/blas_utils.hpp>
 
 namespace gansu {
 
 // Forward declaration: defined in eri_stored.cu
 double mp2_from_full_moeri(
     const double* d_eri_mo, const double* d_C, const double* d_eps,
-    int nao, int occ);
+    int nao, int occ, int frozen = 0);
 
 
 // 3-center COO key: Q(21bit) | μ(21bit) | ν(21bit), μ ≤ ν

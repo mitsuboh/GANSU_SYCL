@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -60,7 +61,8 @@ public:
     ADC2Operator(const real_t* d_eri_mo,
                  const real_t* d_orbital_energies,
                  int nocc, int nvir, int nao,
-                 bool is_triplet = false);
+                 bool is_triplet = false,
+                 int occ_offset = 0, int vir_start = -1);
 
     /**
      * @brief Construct ADC(2) operator from pre-built MO ERI sub-blocks
@@ -121,6 +123,8 @@ public:
 
     // --- Accessors ---
     int get_nocc() const { return nocc_; }
+    int get_occ_offset() const { return occ_offset_; }
+    int get_vir_start() const { return vir_start_; }
     int get_nvir() const { return nvir_; }
     int get_singles_dim() const { return singles_dim_; }
     int get_doubles_dim() const { return doubles_dim_; }
@@ -140,6 +144,8 @@ private:
     int nao_;
     int singles_dim_;   // nocc * nvir
     int doubles_dim_;   // nocc * nocc * nvir * nvir
+    int occ_offset_;    // frozen core offset (0 = no frozen core)
+    int vir_start_;     // virtual orbital start in MO-ERI indices
 
     real_t omega_ = 0.0;
     bool is_triplet_ = false;    // true for triplet excited states

@@ -275,10 +275,26 @@ public:
      */
     void set_post_hf_energy(real_t energy) { post_hf_energy_ = energy; }
 
+    /// CCSD 1-RDM accessors (for DMET / property post-analysis)
+    std::vector<real_t>& get_ccsd_1rdm_mo() { return ccsd_1rdm_mo_; }
+    std::vector<real_t>& get_ccsd_1rdm_ao() { return ccsd_1rdm_ao_; }
+    const std::vector<real_t>& get_ccsd_1rdm_mo() const { return ccsd_1rdm_mo_; }
+    const std::vector<real_t>& get_ccsd_1rdm_ao() const { return ccsd_1rdm_ao_; }
+
     /**
      * @brief Get the number of excited states to compute
      */
     int get_n_excited_states() const { return n_excited_states_; }
+
+    /**
+     * @brief Get the number of frozen core orbitals
+     */
+    int get_num_frozen_core() const { return num_frozen_core_; }
+
+    /**
+     * @brief Get the number of active (non-frozen) occupied orbitals
+     */
+    int get_num_active_occ() const { return num_electrons / 2 - num_frozen_core_; }
 
     /**
      * @brief Get ADC(2) solver mode: "schur_static", "schur_omega", or "full"
@@ -393,17 +409,26 @@ protected:
 
     bool hasMatrixC_ = false; ///< Flag indicating whether the coefficient matrix has been computed. Once computed, it is set to true.
 
-    // Post-HF methods                                                                                                                  
+    // Post-HF methods
     PostHFMethod post_hf_method_; ///< Post-HF method
     real_t post_hf_energy_; ///< Post-HF energy
     int n_excited_states_; ///< Number of excited states to compute
     std::string adc2_solver_; ///< ADC(2) solver mode: schur_static, schur_omega, full
-    std::string spin_type_; ///< Spin type for excited states: "singlet" or "triplet"
     std::string eom_mp2_solver_; ///< EOM-MP2 solver mode: full, schur
     std::string eom_cc2_solver_; ///< EOM-CC2 solver mode: auto, schur_static, schur_omega, full
+    std::string spin_type_; ///< Spin type for excited states: "singlet" or "triplet"
+    int num_frozen_core_; ///< Number of frozen core orbitals (0 = no frozen core)
     std::vector<real_t> excitation_energies_; ///< Excitation energies (CIS/EOM)
     std::vector<real_t> oscillator_strengths_; ///< Oscillator strengths (CIS/EOM)
     std::string excited_state_report_; ///< Formatted excited state report for final summary
+
+    // ECP data (from Molecular)
+    bool has_ecp_ = false;
+    std::unordered_map<std::string, ElementECP> ecp_data_;
+
+    // CCSD 1-RDM (correlation density, non-relaxed). Filled by CCSD_DENSITY method.
+    std::vector<real_t> ccsd_1rdm_mo_; ///< [nao*nao] row-major, MO basis (incl. HF reference)
+    std::vector<real_t> ccsd_1rdm_ao_; ///< [nao*nao] row-major, AO basis
 
 
     // for Diect SCF

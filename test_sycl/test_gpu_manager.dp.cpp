@@ -229,11 +229,12 @@ auto myQ = GPUHandle::syclqueue();
     d_C = sycl::malloc_device<double>(size * size, myQ);
 
     // Copy input matrices to device
-    myQ.memcpy(d_A, h_A, size * size * sizeof(double));
+    myQ.memcpy(d_A, h_A, size * size * sizeof(double)).wait();
     myQ.memcpy(d_B, h_B, size * size * sizeof(double)).wait();
 
     // Perform weighted sum: C = 2.0 * A + 0.5 * B
-    weightedMatrixSum(myQ, d_A, d_B, d_C, 2.0, 0.5, size);
+    sycl::event ev = weightedMatrixSum(myQ, d_A, d_B, d_C, 2.0, 0.5, size);
+    ev.wait();
 
     // Copy result back to host
     std::vector<double> h_C(size * size);
@@ -270,11 +271,13 @@ auto myQ = GPUHandle::syclqueue();
     d_C = sycl::malloc_device<double>(size * size, myQ);
 
     // Copy input matrices to device
-    myQ.memcpy(d_A, h_A, size * size * sizeof(double));
+    myQ.memcpy(d_A, h_A, size * size * sizeof(double)).wait();
     myQ.memcpy(d_B, h_B, size * size * sizeof(double)).wait();
 
     // Perform addition: C = A + B
-    matrixAddition(myQ, d_A, d_B, d_C, size);
+//    matrixAddition(myQ, d_A, d_B, d_C, size);
+sycl::event ev = matrixAddition(myQ, d_A, d_B, d_C, size);
+ev.wait();
 
     // Copy result back to host
     std::vector<double> h_C(size * size);
@@ -311,11 +314,11 @@ auto myQ = GPUHandle::syclqueue();
     d_C = sycl::malloc_device<double>(size * size, myQ);
 
     // Copy input matrices to device
-    myQ.memcpy(d_A, h_A, size * size * sizeof(double));
+    myQ.memcpy(d_A, h_A, size * size * sizeof(double)).wait();
     myQ.memcpy(d_B, h_B, size * size * sizeof(double)).wait();
 
     // Perform subtraction: C = A - B
-    matrixSubtraction(myQ, d_A, d_B, d_C, size);
+    matrixSubtraction(myQ, d_A, d_B, d_C, size).wait();
 
     // Copy result back to host
     std::vector<double> h_C(size * size);

@@ -24,6 +24,8 @@
 #include "eri_stored.hpp"
 #include "device_host_memory.hpp"
 #include "cphf_solver.hpp"
+#include "ccsd_lambda.hpp"
+#include "progress.hpp"
 
 #include "ao2mo.syh"
 
@@ -34,6 +36,12 @@
 #include <cmath>
 
 namespace gansu {
+
+// Forward declaration: full MO-ERI based MP2 helper defined later in this file.
+// Referenced by the CPU fallback in ERI_Hash_RHF / ERI_Direct_RHF compute_mp2_energy.
+double mp2_from_full_moeri(
+    const double* d_eri_mo, const double* d_C, const double* d_eps,
+    int nao, int occ, int frozen = 0);
 
 // Atomic max for double precision (since CUDA does not provide atomicMax for double)
 inline double atomicMaxDouble(double* addr, double val)
@@ -152,7 +160,20 @@ void transform_ao_eri_to_mo_eri_full(const double *d_eri_ao, const double *d_C,
     // ------------------------------------------------------------------
     // Step 1: Build D = kron(C, C)
     // ------------------------------------------------------------------
-    {
+    if (!gpu::gpu_available()) {
+        // CPU fallback: D[P,R] = C[mu,p] * C[nu,q]  where P=mu*nao+nu, R=p*nao+q
+        size_t total = (size_t)N * (size_t)N;
+        #pragma omp parallel for
+        for (size_t idx = 0; idx < total; idx++) {
+            int R = idx % N;
+            int P = idx / N;
+            int mu = P / nao;
+            int nu = P % nao;
+            int p = R / nao;
+            int q = R % nao;
+            d_D[(size_t)P * N + R] = d_C[(size_t)mu * nao + p] * d_C[(size_t)nu * nao + q];
+        }
+    } else {
         size_t total = (size_t)N * (size_t)N;
         int threads = 256;
         int blocks = (int)((total + threads - 1) / threads);
@@ -243,7 +264,9 @@ void extract_subblock_4d(const sycl::nd_item<1> item,
 void extract_w_oovv_kernel(const sycl::nd_item<1> item,
                                        const double* __restrict__ eri_mo,
                                        double* __restrict__ w_oovv,
-                                       int N, int nocc, int nvir) {
+                                       int N, int nocc, int nvir,
+                                       int occ_off = 0, int vir_off = -1) {
+    if (vir_off < 0) vir_off = occ_off + nocc;  // default: virtual starts after occupied
     const size_t gid = item.get_global_linear_id();
     size_t total = (size_t)nocc * nocc * nvir * nvir;
     if (gid >= total) return;
@@ -255,9 +278,10 @@ void extract_w_oovv_kernel(const sycl::nd_item<1> item,
 
     size_t N3 = (size_t)N * N * N;
     size_t N2 = (size_t)N * N;
-    int oc = nocc + c, od = nocc + d;
-    double v_cd = eri_mo[(size_t)k * N3 + (size_t)oc * N2 + (size_t)l * N + od];
-    double v_dc = eri_mo[(size_t)k * N3 + (size_t)od * N2 + (size_t)l * N + oc];
+    int ki = occ_off + k, li = occ_off + l;
+    int oc = vir_off + c, od = vir_off + d;
+    double v_cd = eri_mo[(size_t)ki * N3 + (size_t)oc * N2 + (size_t)li * N + od];
+    double v_dc = eri_mo[(size_t)ki * N3 + (size_t)od * N2 + (size_t)li * N + oc];
     w_oovv[gid] = 2.0 * v_cd - v_dc;
 }
 
@@ -550,6 +574,22 @@ void compute_Fkc_kernel(const sycl::nd_item<2> item,
 static void gpu_extract_subblock(const double* d_eri_mo, double* d_out, int N,
                                   int off0, int sz0, int off1, int sz1,
                                   int off2, int sz2, int off3, int sz3) {
+    if (!gpu::gpu_available()) {
+        // CPU: extract 4D sub-block matching GPU kernel indexing:
+        // GPU: out[gid] = eri_mo[p*N³ + r*N² + q*N + s]  where p=off0+i0, q=off1+i1, r=off2+i2, s=off3+i3
+        // Note: 2nd and 3rd indices are swapped in memory layout (chemist's notation)
+        #pragma omp parallel for collapse(2)
+        for (int i0 = 0; i0 < sz0; i0++)
+            for (int i1 = 0; i1 < sz1; i1++)
+                for (int i2 = 0; i2 < sz2; i2++)
+                    for (int i3 = 0; i3 < sz3; i3++) {
+                        int p = off0+i0, q = off1+i1, r = off2+i2, s = off3+i3;
+                        size_t src = ((size_t)p*N*N*N + (size_t)r*N*N + (size_t)q*N + s);
+                        size_t dst = ((size_t)i0*sz1*sz2*sz3 + i1*sz2*sz3 + i2*sz3 + i3);
+                        d_out[dst] = d_eri_mo[src];
+                    }
+        return;
+    }
     sycl::queue& workq = gpu::GPUHandle::syclqueue();   
     size_t total = (size_t)sz0 * sz1 * sz2 * sz3;
     int threads = 256;
@@ -576,15 +616,30 @@ void transform_ao_eri_to_mo_eri_4stage(
     double* d_tmp = tracked_syclMalloc<double>(N4, workq);
 
     auto permute4d = [&](const double* in, double* out, int p0, int p1, int p2, int p3) {
-        int threads = 256;
-        int blocks = (int)((N4 + threads - 1) / threads);
+        if (!gpu::gpu_available()) {
+            // CPU fallback: out[j0,j1,j2,j3] = in[i0,i1,i2,i3] where j_{p_k} = i_k
+            #pragma omp parallel for
+            for (size_t gid = 0; gid < N4; gid++) {
+                int i3 = gid % N; size_t rem = gid / N;
+                int i2 = rem % N; rem /= N;
+                int i1 = rem % N;
+                int i0 = (int)(rem / N);
+                int out_i[4];
+                out_i[p0] = i0; out_i[p1] = i1; out_i[p2] = i2; out_i[p3] = i3;
+                size_t out_gid = ((size_t)out_i[0]*N + out_i[1])*(size_t)N*N + (size_t)out_i[2]*N + out_i[3];
+                out[out_gid] = in[gid];
+            }
+        } else {
+            int threads = 256;
+            int blocks = (int)((N4 + threads - 1) / threads);
 
-        auto e = workq.parallel_for(
-            sycl::nd_range<1>(blocks * threads, threads),
-            [=](sycl::nd_item<1> item) {
-                tensor4d_permute_kernel(item, in, out, N, p0, p1, p2, p3);
-        });
-        e.wait();
+            auto e = workq.parallel_for(
+                sycl::nd_range<1>(blocks * threads, threads),
+                [=](sycl::nd_item<1> item) {
+                    tensor4d_permute_kernel(item, in, out, N, p0, p1, p2, p3);
+            });
+            e.wait();
+        }
     };
 
     // Stage 1: half1[p,ν,λ,σ] = sum_μ C^T[p,μ] × eri_ao[μ, ν*N²+λ*N+σ]
@@ -657,6 +712,23 @@ void check_moeri(const double* d_eri_mo,
     const double* d_C,
     int num_basis)
 {
+    if (!gpu::gpu_available()) {
+        // CPU fallback: brute-force MO ERI check (debug only)
+        size_t total = (size_t)num_basis * num_basis * num_basis * num_basis;
+        for (size_t gid = 0; gid < total; gid++) {
+            size_t t = gid;
+            int s  = (int)(t % num_basis); t /= num_basis;
+            int r  = (int)(t % num_basis); t /= num_basis;
+            int q  = (int)(t % num_basis); t /= num_basis;
+            int p  = (int)(t % num_basis);
+            double eri_mo_val = d_eri_mo[idx4_to_1(num_basis, p, q, r, s)];
+            double eri_mo_val_bruteforce = eri_mo_bruteforce(d_eri_ao, d_C, num_basis, p, q, r, s);
+            if (fabs(eri_mo_val - eri_mo_val_bruteforce) > 1e-10) {
+                printf("Mismatch: (%d,%d,%d,%d): eri_mo=%18.10f, eri_mo_bruteforce=%18.10f\n",
+                       p, q, r, s, eri_mo_val, eri_mo_val_bruteforce);
+            }
+        }
+    } else {
     const int num_threads = 256;
 
     size_t total = (size_t)num_basis * num_basis * num_basis * num_basis;
@@ -678,6 +750,7 @@ void check_moeri(const double* d_eri_mo,
     }
 
     workq.wait_and_throw();
+    } // else (gpu_available)
 }
 
 
@@ -689,12 +762,14 @@ void mp2_from_moeri_kernel(
     const double* __restrict__ eri_mo,  // device, nao^4, row-major
     const double* __restrict__ eps,     // device, nao
     int nao, int occ,
-    double* __restrict__ E_out)
+    double* __restrict__ E_out,
+    int frozen = 0)
 {
+    const int active_occ = occ - frozen;
     const int vir = nao - occ;
 
     const size_t gid = (size_t)item_ct1.get_global_linear_id();
-    size_t total = (size_t)occ * occ * (size_t)vir * (size_t)vir;
+    size_t total = (size_t)active_occ * active_occ * (size_t)vir * (size_t)vir;
 
     double contrib = 0.0;
 
@@ -703,9 +778,12 @@ void mp2_from_moeri_kernel(
 
         int b_ = (int)(t % vir); t /= vir;
         int a_ = (int)(t % vir); t /= vir;
-        int j  = (int)(t % occ); t /= occ;
-        int i  = (int)(t % occ);
+        int j  = (int)(t % active_occ); t /= active_occ;
+        int i  = (int)(t % active_occ);
 
+        // Offset by frozen core
+        i += frozen;
+        j += frozen;
         int a = occ + a_;
         int b = occ + b_;
 
@@ -806,22 +884,38 @@ double mp2_from_aoeri_via_full_moeri(
         std::string str = "Computing MP2 energy from full MO ERI... ";
         PROFILE_ELAPSED_TIME(str);
 
-        /*
-        DPCT1049:2: The work-group size passed to the SYCL kernel may exceed the
-        limit. To get the device limit, query info::device::max_work_group_size.
-        Adjust the work-group size if needed.
-        */
-        {
-            gpu::require_fp64(q_ct1);
-
-            q_ct1.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(blocks * threads),
-                                  sycl::range<1>(threads)),
-                [=](sycl::nd_item<1> item_ct1) {
-                    mp2_from_moeri_kernel(item_ct1, d_eri_mo, d_eps, nao, occ, d_E);
-                });
+        if (!gpu::gpu_available()) {
+            // CPU fallback: MP2 energy from full MO ERI
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = occ + a_, b = occ + b_;
+                double denom = d_eps[i] + d_eps[j] - d_eps[a] - d_eps[b];
+                if (fabs(denom) > 1e-14) {
+                    double iajb = d_eri_mo[idx4_to_1(nao, i, a, j, b)];
+                    double ibja = d_eri_mo[idx4_to_1(nao, i, b, j, a)];
+                    cpu_E += iajb * (2.0 * iajb - ibja) / denom;
+                }
+            }
+            *d_E = cpu_E;
+        } else {
+            {
+                gpu::require_fp64(q_ct1);
+ 
+                q_ct1.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(blocks * threads),
+                                      sycl::range<1>(threads)),
+                    [=](sycl::nd_item<1> item_ct1) {
+                        mp2_from_moeri_kernel(item_ct1, d_eri_mo, d_eps, nao, occ, d_E);
+                    });
+            }
+            q_ct1.wait_and_throw();
         }
-        q_ct1.wait_and_throw();
     }
 
 
@@ -903,17 +997,52 @@ real_t mp2_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
     }
     q_ct1.memset(d_mp2_energy, 0.0, sizeof(real_t)).wait();
 
-    {
-        gpu::require_fp64(q_ct1);
+    if (!gpu::gpu_available()) {
+        // CPU fallback: brute-force MP2 with on-the-fly AO→MO transformation
+        double cpu_E = 0.0;
+        #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+        for (size_t gid = 0; gid < total; gid++) {
+            size_t t = gid;
+            int b_ = (int)(t % vir); t /= vir;
+            int a_ = (int)(t % vir); t /= vir;
+            int j  = (int)(t % occ); t /= occ;
+            int i  = (int)(t % occ);
+            int a = num_occ + a_, b = num_occ + b_;
+            double denom = d_orbital_energies[i] + d_orbital_energies[j] - d_orbital_energies[a] - d_orbital_energies[b];
+            if (fabs(denom) > 1e-14) {
+                // Brute-force AO→MO integral (ia|jb)
+                auto eri_bf = [&](int p, int q, int r, int s) -> double {
+                    double sum = 0.0;
+                    for (int mu = 0; mu < num_basis; mu++)
+                        for (int nu = 0; nu < num_basis; nu++)
+                            for (int la = 0; la < num_basis; la++)
+                                for (int si = 0; si < num_basis; si++)
+                                    sum += d_coefficient_matrix[(size_t)num_basis*mu+p]
+                                         * d_coefficient_matrix[(size_t)num_basis*nu+q]
+                                         * d_coefficient_matrix[(size_t)num_basis*la+r]
+                                         * d_coefficient_matrix[(size_t)num_basis*si+s]
+                                         * d_eri[idx4_to_1(num_basis, mu, nu, la, si)];
+                    return sum;
+                };
+                double iajb = eri_bf(i, a, j, b);
+                double ibja = eri_bf(i, b, j, a);
+                cpu_E += iajb * (2.0*iajb - ibja) / denom;
+            }
+        }
+        *d_mp2_energy = cpu_E;
+    } else {
+        {
+            gpu::require_fp64(q_ct1);
 
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                              sycl::range<1>(num_threads)),
-            [=](sycl::nd_item<1> item_ct1) {
-                mp2_naive_kernel(item_ct1, d_eri, d_coefficient_matrix,
-                                 d_orbital_energies, num_basis, num_occ,
-                                 d_mp2_energy);
-            });
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                  sycl::range<1>(num_threads)),
+                [=](sycl::nd_item<1> item_ct1) {
+                    mp2_naive_kernel(item_ct1, d_eri, d_coefficient_matrix,
+                                     d_orbital_energies, num_basis, num_occ,
+                                     d_mp2_energy);
+                });
+        }
     }
 
     real_t h_mp2_energy;
@@ -1243,6 +1372,63 @@ void mp2_stored_kernel_ovov(
 }
 */
 
+// SOS-MP2: opposite-spin only kernel — no exchange integral load needed
+SYCL_EXTERNAL void mp2_sos_kernel_ovov(const sycl::nd_item<1>& item,
+    auto& Eos,
+    const double* __restrict__ g_eri_mo, const double* __restrict__ g_eps,
+    int num_occupied, int num_virtual)
+{
+    const size_t seq = item.get_global_linear_id();
+    const size_t total = (size_t)num_occupied * num_virtual * (size_t)num_occupied * num_virtual;
+
+    double os = 0.0;
+
+    if (seq < total) {
+        const int ia = seq / (num_occupied * num_virtual);
+        const int jb = seq % (num_occupied * num_virtual);
+        const int i = ia / num_virtual;
+        const int a = ia % num_virtual;
+        const int j = jb / num_virtual;
+        const int b = jb % num_virtual;
+
+        const double iajb = g_eri_mo[ ovov2seq( i, a, j, b, num_occupied, num_virtual)];
+        const double denom = g_eps[i] + g_eps[j] - g_eps[num_occupied + a] - g_eps[num_occupied + b];
+
+        os = iajb * iajb / denom;
+    }
+
+    Eos.combine(os);
+}
+
+// SCS-MP2: compute E_os and E_ss separately
+SYCL_EXTERNAL void mp2_scs_kernel_ovov(const sycl::nd_item<1>& item,
+    auto& Eos, auto& Ess,
+    const double* __restrict__ g_eri_mo, const double* __restrict__ g_eps,
+    int num_occupied, int num_virtual)
+{
+    const size_t seq = item.get_global_linear_id();
+    const size_t total = (size_t)num_occupied * num_virtual * (size_t)num_occupied * num_virtual;
+
+    double os = 0.0; double ss = 0.0;
+
+    if (seq < total) {
+        const int ia = seq / (num_occupied * num_virtual);
+        const int jb = seq % (num_occupied * num_virtual);
+        const int i = ia / num_virtual;
+        const int a = ia % num_virtual;
+        const int j = jb / num_virtual;
+        const int b = jb % num_virtual;
+
+        const double iajb = g_eri_mo[ ovov2seq(i, a, j, b, num_occupied, num_virtual)];
+        const double jaib = g_eri_mo[ ovov2seq(j, a, i, b, num_occupied, num_virtual)];
+        const double denom = g_eps[i] + g_eps[j] - g_eps[num_occupied + a] - g_eps[num_occupied + b];
+        os = iajb * iajb / denom;
+        ss = iajb * (iajb - jaib) / denom;
+    }
+
+    Eos.combine(os);
+    Ess.combine(ss);
+}
 
 double mp2_from_aoeri_via_required_moeri(
     double* d_eri_ao,
@@ -1276,52 +1462,40 @@ double mp2_from_aoeri_via_required_moeri(
         std::string str = "Computing MP2 energy from (ia|jb) MO ERI... ";
         PROFILE_ELAPSED_TIME(str);
 
-        // Define threads and blocks
-        const int threads_per_block = 256;
-        const size_t num_blocks = (total + threads_per_block - 1) / threads_per_block;
+        if (!gpu::gpu_available()) {
+            // CPU fallback: MP2 from (ia|jb) stored MO ERI
+            auto ovov2seq_cpu = [&](int i, int a, int j, int b) -> size_t {
+                return (((size_t)i * num_virtual + a) * num_occupied + j) * num_virtual + b;
+            };
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t seq = 0; seq < total; seq++) {
+                int ia = (int)(seq / (num_occupied * num_virtual));
+                int jb = (int)(seq % (num_occupied * num_virtual));
+                int i = ia / num_virtual, a = ia % num_virtual;
+                int j = jb / num_virtual, b = jb % num_virtual;
+                double iajb = d_eri_mo_ovov[ovov2seq_cpu(i, a, j, b)];
+                double jaib = d_eri_mo_ovov[ovov2seq_cpu(j, a, i, b)];
+                cpu_E += iajb * (2.0 * iajb - jaib) / (d_orbital_energies[i] + d_orbital_energies[j] - d_orbital_energies[num_occupied + a] - d_orbital_energies[num_occupied + b]);
+            }
+            *d_E = cpu_E;
+        } else {
+            // Define threads and blocks
+            const int threads_per_block = 256;
+            const size_t num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
-        gpu::require_fp64(workq);
+            gpu::require_fp64(workq);
 
-        workq.submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                [=](sycl::nd_item<1> item) {
-                    mp2_stored_kernel_ovov(item,
-                                           d_E, d_eri_mo_ovov,
-                                           d_orbital_energies, num_occupied,
-                                           num_virtual);
-                    });
-/*
-            // Reduction object for MP2 energy
-            auto energy_reduction = sycl::reduction(d_E, h, sycl::plus<>());
-
-            h.parallel_for(
-                sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                energy_reduction,
-                [=](sycl::nd_item<1> item, auto& energy_acc) {
-                    size_t idx = item.get_global_linear_id();
-                    if (idx >= total) return;
-
-                    // Map linear index to (i,a,j,b)
-                    size_t ia = idx / (num_occupied * num_virtual);
-                    size_t jb = idx % (num_occupied * num_virtual);
-                    int i = ia / num_virtual;
-                    int a = ia % num_virtual;
-                    int j = jb / num_virtual;
-                    int b = jb % num_virtual;
-
-                    // Compute MP2 contribution
-                    double iajb = d_eri_mo_ovov[ovov2seq(i,a,j,b,num_occupied,num_virtual)];
-                    double jaib = d_eri_mo_ovov[ovov2seq(j,a,i,b,num_occupied,num_virtual)];
-                    double tmp = iajb * (2.0*iajb - jaib) /
-                                 (d_orbital_energies[i] + d_orbital_energies[j] -
-                                  d_orbital_energies[num_occupied + a] -
-                                  d_orbital_energies[num_occupied + b]);
-
-                    // Add contribution via reduction
-                    energy_acc += tmp;
-                });
-*/
-        }).wait();
+            workq.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+                   [=](sycl::nd_item<1> item) {
+                        mp2_stored_kernel_ovov(item,
+                                              d_E, d_eri_mo_ovov,
+                                               d_orbital_energies, num_occupied,
+                                               num_virtual);
+                        });
+            }).wait();
+        }
     }
 
     // --- Copy energy back to host ---
@@ -1413,25 +1587,153 @@ double mp2_from_aoeri_via_required_moeri(
 real_t ERI_Stored_RHF::compute_mp2_energy() {
     PROFILE_FUNCTION();
 
-    // Naive implementation for MP2 energy calculation 
-    // Note: Integral transformation is performed on-the-fly.
-
-    const int num_occ = rhf_.get_num_electrons() / 2; // number of occupied orbitals for RHF
+    const int num_frozen = rhf_.get_num_frozen_core();
+    const int num_occ = rhf_.get_num_electrons() / 2;
     const int num_basis = rhf_.get_num_basis();
     DeviceHostMatrix<real_t>& coefficient_matrix = rhf_.get_coefficient_matrix();
     DeviceHostMemory<real_t>& orbital_energies = rhf_.get_orbital_energies();
     const real_t* d_C = coefficient_matrix.device_ptr();
     const real_t* d_eps = orbital_energies.device_ptr();
-    //const real_t* d_eri = eri_matrix_.device_ptr();
     real_t* d_eri = eri_matrix_.device_ptr();
 
+#ifndef GANSU_CPU_ONLY
+    if (!gpu::gpu_available()) {
+#endif
+        // === CPU MP2 via O(N^5) quarter-transform AO→MO ===
+        // Standard 4-step scheme: contract one C-index at a time so each
+        // step is O(N^5) instead of the O(N^8) naive loop.
+        //   Step 1: T1[nu,la,si, i]   = sum_mu C[mu,i] * (mu nu|la si)
+        //   Step 2: T2[la,si, i,a]    = sum_nu C[nu,a+nocc] * T1[nu,la,si, i]
+        //   Step 3: T3[si, i,a, j]    = sum_la C[la,j] * T2[la,si, i,a]
+        //   Step 4: G[i,a,j,b]        = sum_si C[si,b+nocc] * T3[si, i,a, j]
+        // Then accumulate E_MP2 = sum_{iajb} (ia|jb)*(2(ia|jb)-(ib|ja))/denom.
+        const int N = num_basis;
+        const int nocc = num_occ;
+        const int nvir = N - nocc;
+        const size_t N2 = (size_t)N * N;
+        const size_t N3 = (size_t)N * N * N;
 
+        // Step 1: contract mu.  T1 is (N × N × N × nocc) with layout
+        //   T1[((nu*N + la)*N + si)*nocc + i]
+        std::vector<double> T1((size_t)N3 * nocc, 0.0);
+        #pragma omp parallel for collapse(2) schedule(static)
+        for (int nu = 0; nu < N; nu++) {
+            for (int la = 0; la < N; la++) {
+                for (int si = 0; si < N; si++) {
+                    double* out = &T1[(((size_t)nu * N + la) * N + si) * nocc];
+                    for (int mu = 0; mu < N; mu++) {
+                        const double val = d_eri[((size_t)mu * N + nu) * N2 + (size_t)la * N + si];
+                        if (val == 0.0) continue;
+                        const double* Cmu = &d_C[mu * N];
+                        for (int i = 0; i < nocc; i++) {
+                            out[i] += Cmu[i] * val;
+                        }
+                    }
+                }
+            }
+        }
+ 
+        // Step 2: contract nu over virtual MOs.  T2 is (N × N × nocc × nvir)
+        //   T2[((la*N + si)*nocc + i)*nvir + a]
+        std::vector<double> T2((size_t)N2 * nocc * nvir, 0.0);
+        #pragma omp parallel for collapse(2) schedule(static)
+        for (int la = 0; la < N; la++) {
+            for (int si = 0; si < N; si++) {
+                for (int i = 0; i < nocc; i++) {
+                    double* out = &T2[(((size_t)la * N + si) * nocc + i) * nvir];
+                    for (int nu = 0; nu < N; nu++) {
+                        const double t1 = T1[(((size_t)nu * N + la) * N + si) * nocc + i];
+                        if (t1 == 0.0) continue;
+                        const double* Cnu_vir = &d_C[nu * N + nocc];
+                        for (int a = 0; a < nvir; a++) {
+                            out[a] += Cnu_vir[a] * t1;
+                        }
+                    }
+                }
+            }
+        }
+        // T1 no longer needed.
+        std::vector<double>().swap(T1);
 
+        // Step 3: contract la over occupied MOs.  T3 is (N × nocc × nvir × nocc)
+        //   T3[((si*nocc + i)*nvir + a)*nocc + j]
+        std::vector<double> T3((size_t)N * nocc * nvir * nocc, 0.0);
+        #pragma omp parallel for collapse(2) schedule(static)
+        for (int si = 0; si < N; si++) {
+            for (int i = 0; i < nocc; i++) {
+                for (int a = 0; a < nvir; a++) {
+                    double* out = &T3[(((size_t)si * nocc + i) * nvir + a) * nocc];
+                    for (int la = 0; la < N; la++) {
+                        const double t2 = T2[(((size_t)la * N + si) * nocc + i) * nvir + a];
+                        if (t2 == 0.0) continue;
+                        const double* Cla_occ = &d_C[la * N];
+                        for (int j = 0; j < nocc; j++) {
+                            out[j] += Cla_occ[j] * t2;
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<double>().swap(T2);
+ 
+        // Step 4: contract si over virtual MOs.  G[(i*nvir+a)*nocc*nvir + j*nvir + b] = (ia|jb)
+        std::vector<double> G((size_t)nocc * nvir * nocc * nvir, 0.0);
+        #pragma omp parallel for collapse(2) schedule(static)
+        for (int i = 0; i < nocc; i++) {
+            for (int a = 0; a < nvir; a++) {
+                for (int j = 0; j < nocc; j++) {
+                    double* out = &G[(((size_t)i * nvir + a) * nocc + j) * nvir];
+                    for (int si = 0; si < N; si++) {
+                        const double t3 = T3[(((size_t)si * nocc + i) * nvir + a) * nocc + j];
+                        if (t3 == 0.0) continue;
+                        const double* Csi_vir = &d_C[si * N + nocc];
+                        for (int b = 0; b < nvir; b++) {
+                            out[b] += Csi_vir[b] * t3;
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<double>().swap(T3);
 
-//    real_t E_MP2 = mp2_naive(d_eri, d_C, d_eps, num_basis, num_occ);
-    //real_t E_MP2 = mp2_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ);
-    real_t E_MP2 = mp2_from_aoeri_via_required_moeri(d_eri, d_C, d_eps, num_basis, num_occ);
+        // Step 5: accumulate MP2 energy (skip frozen core orbitals).
+        // E_MP2 = sum_{iajb} (ia|jb) * [2*(ia|jb) - (ib|ja)] / (eps_i + eps_j - eps_a - eps_b)
+        // Index convention: G[((i*nvir+a)*nocc+j)*nvir + b]
+        double E_MP2 = 0.0;
+        #pragma omp parallel for collapse(2) reduction(+:E_MP2) schedule(static)
+        for (int i = num_frozen; i < nocc; i++) {
+            for (int j = num_frozen; j < nocc; j++) {
+                const double ei_plus_ej = d_eps[i] + d_eps[j];
+                for (int a = 0; a < nvir; a++) {
+                    const double ea = d_eps[nocc + a];
+                    for (int b = 0; b < nvir; b++) {
+                        const double eb = d_eps[nocc + b];
+                        const double iajb = G[(((size_t)i * nvir + a) * nocc + j) * nvir + b];
+                        const double ibja = G[(((size_t)i * nvir + b) * nocc + j) * nvir + a];
+                        const double denom = ei_plus_ej - ea - eb;
+                        E_MP2 += iajb * (2.0 * iajb - ibja) / denom;
+                    }
+                }
+            }
+        }
+        return E_MP2;
+#ifndef GANSU_CPU_ONLY
+    }
+#endif
 
+    // === GPU path ===
+    // For OVOV transform, frozen core needs active C columns — use full MO-ERI path when frozen
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+    real_t E_MP2;
+    if (num_frozen > 0) {
+        // Full MO-ERI path with frozen core offset
+        real_t* d_eri_mo = tracked_syclMalloc<real_t>((size_t)num_basis * num_basis * num_basis * num_basis, workq);
+        transform_ao_eri_to_mo_eri_full(d_eri, d_C, num_basis, d_eri_mo);
+        E_MP2 = mp2_from_full_moeri(d_eri_mo, d_C, d_eps, num_basis, num_occ, num_frozen);
+        tracked_syclFree(d_eri_mo);
+    } else {
+        E_MP2 = mp2_from_aoeri_via_required_moeri(d_eri, d_C, d_eps, num_basis, num_occ);
+    }
 
 //    if(fabs(E_MP2_naive - E_MP2_stored) > 1e-8){
 //        std::cerr << "Warning: MP2 energy mismatch between naive and stored MOERI methods." << std::endl;
@@ -1442,6 +1744,163 @@ real_t ERI_Stored_RHF::compute_mp2_energy() {
     return E_MP2;
 }
 
+
+// ============================================================
+//  SCS-MP2 / SOS-MP2 energy calculation
+//  SCS-MP2: E = c_os * E_os + c_ss * E_ss  (c_os=6/5, c_ss=1/3)
+//  SOS-MP2: E = c_os * E_os                 (c_os=1.3)
+// ============================================================
+
+// Compute SCS/SOS-MP2 using OVOV path (no full MO-ERI, memory efficient)
+// mode: 0 = SCS-MP2, 1 = SOS-MP2
+static real_t compute_scaled_mp2_energy_impl(RHF& rhf, real_t* d_eri, int mode) {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+
+    const int num_frozen = rhf.get_num_frozen_core();
+    const int num_occ = rhf.get_num_electrons() / 2;
+    const int num_basis = rhf.get_num_basis();
+    const int num_vir = num_basis - num_occ;
+    DeviceHostMatrix<real_t>& coefficient_matrix = rhf.get_coefficient_matrix();
+    DeviceHostMemory<real_t>& orbital_energies = rhf.get_orbital_energies();
+    const real_t* d_C = coefficient_matrix.device_ptr();
+    const real_t* d_eps = orbital_energies.device_ptr();
+
+    // Frozen core: use full MO-ERI path (same as standard MP2)
+    if (num_frozen > 0) {
+        real_t* d_eri_mo = tracked_syclMalloc<real_t>((size_t)num_basis * num_basis * num_basis * num_basis, workq);
+        transform_ao_eri_to_mo_eri_full(d_eri, d_C, num_basis, d_eri_mo);
+
+        const int active_occ = num_occ - num_frozen;
+        const size_t N = num_basis;
+        const size_t total = (size_t)active_occ * num_vir * active_occ * num_vir;
+        std::vector<double> h_eri(N*N*N*N), h_eps(N);
+        workq.memcpy(h_eri.data(), d_eri_mo, N*N*N*N * sizeof(double));
+        workq.memcpy(h_eps.data(), d_eps, N * sizeof(double)).wait();
+        tracked_syclFree(d_eri_mo);
+
+        double E_os = 0.0, E_ss = 0.0;
+        #pragma omp parallel for reduction(+:E_os,E_ss)
+        for (size_t gid = 0; gid < total; gid++) {
+            size_t t = gid;
+            int b_ = (int)(t % num_vir); t /= num_vir;
+            int a_ = (int)(t % num_vir); t /= num_vir;
+            int j  = (int)(t % active_occ); t /= active_occ;
+            int i  = (int)(t % active_occ);
+            i += num_frozen; j += num_frozen;
+            int a = num_occ + a_, b = num_occ + b_;
+            double denom = h_eps[i] + h_eps[j] - h_eps[a] - h_eps[b];
+            double iajb = h_eri[(((size_t)i*N + a)*N + j)*N + b];
+            E_os += iajb * iajb / denom;
+            double ibja = h_eri[(((size_t)i*N + b)*N + j)*N + a];
+            E_ss += iajb * (iajb - ibja) / denom;
+        }
+
+        std::cout << "  E_os = " << std::setprecision(12) << E_os
+                  << "  E_ss = " << E_ss << std::endl;
+        if (mode == 0) {
+            real_t E_SCS = (6.0/5.0) * E_os + (1.0/3.0) * E_ss;
+            std::cout << "  SCS-MP2 energy (c_os=6/5, c_ss=1/3): " << E_SCS << std::endl;
+            return E_SCS;
+        } else {
+            real_t E_SOS = 1.3 * E_os;
+            std::cout << "  SOS-MP2 energy (c_os=1.3): " << E_SOS << std::endl;
+            return E_SOS;
+        }
+    }
+
+    // Non-frozen: use OVOV path (memory efficient, no full MO-ERI)
+    double* d_eri_tmp = tracked_syclMalloc<double>(num_occ * (size_t)num_basis * num_basis * num_basis, workq);
+    if (!d_eri_tmp) { THROW_EXCEPTION("cudaMalloc failed for d_eri_tmp."); }
+
+    {
+        std::string str = "Computing AO -> MO (ia|jb) integral transformation... ";
+        PROFILE_ELAPSED_TIME(str);
+        // d_eri will be overwritten with OVOV MO ERIs
+        transform_eri_ao2mo_dgemm_ovov(workq, d_eri, d_eri_tmp, d_C, num_occ, num_vir);
+        workq.wait();
+    }
+    double* d_eri_mo_ovov = d_eri;
+    tracked_syclFree(d_eri_tmp);
+
+    const size_t total = (size_t)num_occ * num_vir * num_occ * num_vir;
+
+    double* d_E_os = tracked_syclMalloc<double>(1, workq);
+    double* d_E_ss = tracked_syclMalloc<double>(1, workq);
+    workq.memset(d_E_os, 0, sizeof(double));
+    workq.memset(d_E_ss, 0, sizeof(double));
+
+    constexpr size_t threads = 256;
+    const size_t global = ((total + threads - 1) / threads) * threads;
+
+    if (!gpu::gpu_available()) {
+        auto ovov2seq_cpu = [&](int i, int a, int j, int b) -> size_t {
+            return (((size_t)i * num_vir + a) * num_occ + j) * num_vir + b;
+        };
+        double cpu_os = 0.0, cpu_ss = 0.0;
+        #pragma omp parallel for reduction(+:cpu_os,cpu_ss)
+        for (size_t seq = 0; seq < total; seq++) {
+            int ia = (int)(seq / (num_occ * num_vir));
+            int jb = (int)(seq % (num_occ * num_vir));
+            int i = ia / num_vir, a = ia % num_vir;
+            int j = jb / num_vir, b = jb % num_vir;
+            double iajb = d_eri_mo_ovov[ovov2seq_cpu(i, a, j, b)];
+            double jaib = d_eri_mo_ovov[ovov2seq_cpu(j, a, i, b)];
+            double denom = d_eps[i] + d_eps[j] - d_eps[num_occ + a] - d_eps[num_occ + b];
+            cpu_os += iajb * iajb / denom;
+            cpu_ss += iajb * (iajb - jaib) / denom;
+        }
+        *d_E_os = cpu_os;
+        *d_E_ss = cpu_ss;
+    } else {
+        double zero = 0.0;
+        workq.memcpy(d_E_os, &zero, sizeof(double)).wait();
+        workq.memcpy(d_E_ss, &zero, sizeof(double)).wait();
+
+        workq.submit([&](sycl::handler& cgh) {
+            auto red_os = sycl::reduction(d_E_os, sycl::plus<double>());
+            auto red_ss = sycl::reduction(d_E_ss, sycl::plus<double>());
+
+            cgh.parallel_for(
+                sycl::nd_range<1>(global, threads),
+                red_os, red_ss,
+                [=](sycl::nd_item<1> item, auto& Eos, auto& Ess){
+                    mp2_scs_kernel_ovov( item, Eos, Ess, d_eri_mo_ovov, d_eps, num_occ, num_vir);
+            });
+        });
+//        mp2_scs_kernel_ovov<<<blocks, threads>>>(d_E_os, d_E_ss, d_eri_mo_ovov, d_eps, num_occ, num_vir);
+//        cudaDeviceSynchronize();
+        workq.wait();
+    }
+
+    double h_E_os = 0.0, h_E_ss = 0.0;
+    workq.memcpy(&h_E_os, d_E_os, sizeof(double));
+    workq.memcpy(&h_E_ss, d_E_ss, sizeof(double)).wait();
+    tracked_syclFree(d_E_os);
+    tracked_syclFree(d_E_ss);
+
+    std::cout << "  E_os = " << std::setprecision(12) << h_E_os
+              << "  E_ss = " << h_E_ss
+              << "  E_MP2 = " << (h_E_os + h_E_ss) << std::endl;
+
+    if (mode == 0) {
+        real_t E_SCS = (6.0/5.0) * h_E_os + (1.0/3.0) * h_E_ss;
+        std::cout << "  SCS-MP2 energy (c_os=6/5, c_ss=1/3): " << E_SCS << std::endl;
+        return E_SCS;
+    } else {
+        real_t E_SOS = 1.3 * h_E_os;
+        std::cout << "  SOS-MP2 energy (c_os=1.3): " << E_SOS << std::endl;
+        return E_SOS;
+    }
+}
+
+real_t ERI_Stored_RHF::compute_scs_mp2_energy() {
+    return compute_scaled_mp2_energy_impl(rhf_, eri_matrix_.device_ptr(), 0);
+}
+
+real_t ERI_Stored_RHF::compute_sos_mp2_energy() {
+    return compute_scaled_mp2_energy_impl(rhf_, eri_matrix_.device_ptr(), 1);
+}
 
 // ============================================================
 //  MP2 Effective Densities for Gradient Calculation
@@ -1542,21 +2001,21 @@ void ERI_Stored_RHF::compute_mp2_effective_densities(
     // P_oo = -1 * T̃_mat × T_mat^T, where both are (nocc, nvir*nocc*nvir) in row-major
     // cuBLAS col-major: P_cm(nocc,nocc) = -1 * T_cm^T(nocc,N) × T̃_cm(N,nocc)
     {
-        const double minus_one = -1.0;
         const int N = (int)(nvir * nocc * nvir);
-        oneapi::mkl::blas::column_major::gemm(workq,
-            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
-            nocc, nocc, N,
-            minus_one, d_T2, N,
-            d_T2tilde, N,
-            zero, d_P_oo, nocc);
-/*
-        cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    nocc, nocc, N,
-                    &minus_one, d_T2, N,
-                    d_T2tilde, N,
-                    &zero, d_P_oo, nocc);
-*/
+        if (gpu::gpu_available()) {
+            const double minus_one = -1.0;
+            oneapi::mkl::blas::column_major::gemm(workq,
+                oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                nocc, nocc, N,
+                minus_one, d_T2, N,
+                d_T2tilde, N,
+                zero, d_P_oo, nocc);
+        } else {
+            // Row-major: P_oo(nocc,nocc) = -1 * T̃(nocc,N) * T2(nocc,N)^T
+            gpu::matrixMatrixProductRect(d_T2tilde, d_T2, d_P_oo,
+                                         nocc, nocc, N,
+                                         false, true, false, -1.0);
+        }
     }
 
     // P_vv(a,b) = Σ_{ijc} T̃(i,a,j,c) * T(i,b,j,c)
@@ -2018,6 +2477,14 @@ real_t ERI_Hash_RHF::compute_mp2_energy() {
     const real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
     const real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
 
+    // === CPU fallback: build full MO ERI via AO reconstruction + stored MP2 ===
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(d_C, nao);
+        real_t E = mp2_from_full_moeri(d_mo_eri, d_C, d_eps, nao, nocc);
+        tracked_syclFree(d_mo_eri);
+        return E;
+    }
+
     // Determine block_j (same as Direct MP2)
     size_t free_mem = 0, total_mem = 0;
     syclMemGetInfo(&free_mem, &total_mem,workq);
@@ -2047,7 +2514,68 @@ real_t ERI_Hash_RHF::compute_mp2_energy() {
 
         // Step 1: Half-transform via Hash lookup (replaces on-the-fly Rys computation)
         workq.memset(d_half, 0, nao3 * bj * sizeof(real_t));
-        {
+        if (!gpu::gpu_available()) {
+            // CPU fallback: hash half-transform accumulate
+            // H(m,n,l,j) += (mn|ls) * C(s,j) with 8-fold symmetry deduplication
+            auto cpu_hash_accumulate = [&](int mu, int nu, int la, int si, double val) {
+                if (fabs(val) < 1e-18) return;
+                const size_t nao2bj = (size_t)nao * nao * bj;
+                struct Perm { int m, n, l, s; };
+                Perm perms[8] = {
+                    {mu,nu,la,si}, {nu,mu,la,si}, {mu,nu,si,la}, {nu,mu,si,la},
+                    {la,si,mu,nu}, {si,la,mu,nu}, {la,si,nu,mu}, {si,la,nu,mu}
+                };
+                int n_unique = 0;
+                Perm unique[8];
+                for (int p = 0; p < 8; p++) {
+                    bool dup = false;
+                    for (int q = 0; q < n_unique; q++)
+                        if (perms[p].m == unique[q].m && perms[p].n == unique[q].n &&
+                            perms[p].l == unique[q].l && perms[p].s == unique[q].s) { dup = true; break; }
+                    if (!dup) unique[n_unique++] = perms[p];
+                }
+                for (int p = 0; p < n_unique; p++) {
+                    int m = unique[p].m, n = unique[p].n, l = unique[p].l, s = unique[p].s;
+                    for (int jj = 0; jj < bj; jj++) {
+                        double Csj = d_C[s * nao + (j_start + jj)];
+                        if (fabs(Csj) < 1e-15) continue;
+                        d_half[(size_t)m * nao2bj + (size_t)n * nao * bj + (size_t)l * bj + jj] += val * Csj;
+                    }
+                }
+            };
+            auto decode_key = [](unsigned long long key, int& a, int& b, int& c, int& d) {
+                a = (int)((key >> 48) & 0xFFFF);
+                b = (int)((key >> 32) & 0xFFFF);
+                c = (int)((key >> 16) & 0xFFFF);
+                d = (int)(key & 0xFFFF);
+            };
+
+            if (hash_fock_method_ == HashFockMethod::Compact) {
+                for (size_t tid = 0; tid < num_entries_; tid++) {
+                    int mu, nu, la, si;
+                    decode_key(d_coo_keys_[tid], mu, nu, la, si);
+                    cpu_hash_accumulate(mu, nu, la, si, d_coo_values_[tid]);
+                }
+            } else if (hash_fock_method_ == HashFockMethod::Indexed) {
+                for (size_t tid = 0; tid < num_nonzero_; tid++) {
+                    size_t slot = d_nonzero_indices_[tid];
+                    unsigned long long key = d_hash_keys_[slot];
+                    if (key == 0xFFFFFFFFFFFFFFFFULL) continue;
+                    int mu, nu, la, si;
+                    decode_key(key, mu, nu, la, si);
+                    cpu_hash_accumulate(mu, nu, la, si, d_hash_values_[slot]);
+                }
+            } else { // Fullscan
+                const size_t capacity = hash_capacity_mask_ + 1;
+                for (size_t tid = 0; tid < capacity; tid++) {
+                    unsigned long long key = d_hash_keys_[tid];
+                    if (key == 0xFFFFFFFFFFFFFFFFULL) continue;
+                    int mu, nu, la, si;
+                    decode_key(key, mu, nu, la, si);
+                    cpu_hash_accumulate(mu, nu, la, si, d_hash_values_[tid]);
+                }
+            }
+        } else {
             const int threads = 256;
             if (hash_fock_method_ == HashFockMethod::Compact) {
                 const int blocks = ((int)num_entries_ + threads - 1) / threads;
@@ -2101,45 +2629,91 @@ using namespace oneapi::mkl;
             const size_t M_naobj = (size_t)nao * bj;
 
             for (int i = 0; i < nocc; i++) {
-                blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
-                    M_nao2bj, 1, nao, alpha,
-                    d_half, M_nao2bj, d_C + i, nao,
-                    beta_zero, d_Ki, M_nao2bj);
+                if (gpu::gpu_available()) {
+                    blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
+                        M_nao2bj, 1, nao, alpha,
+                        d_half, M_nao2bj, d_C + i, nao,
+                        beta_zero, d_Ki, M_nao2bj);
 
-                blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
-                    M_naobj, nvir, nao, alpha,
-                    d_Ki, M_naobj, d_C + nocc, nao,
-                    beta_zero, d_Li, M_naobj);
+                    blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
+                        M_naobj, nvir, nao, alpha,
+                        d_Ki, M_naobj, d_C + nocc, nao,
+                        beta_zero, d_Li, M_naobj);
 
-                for (int a = 0; a < nvir; a++) {
-                    oneapi::mkl::blas::column_major::gemm(workq, oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                        bj, nvir, nao, alpha,
-                        d_Li + (size_t)a * nao * bj, bj,
-                        d_C + nocc, nao,
-                        beta_zero,
-                        d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
-                }
+                    for (int a = 0; a < nvir; a++) {
+                        blas::column_major::gemm(workq, transpose::nontrans, transpose::trans,
+                            bj, nvir, nao, alpha,
+                            d_Li + (size_t)a * nao * bj, bj,
+                            d_C + nocc, nao,
+                            beta_zero,
+                            d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
+                    }
+                } else {
+                    // CPU fallback: cuBLAS col-major → row-major reinterpretation.
+                    // C_rm(nao, nao) row-major.  Column i of C_rm (non-contiguous) is needed.
+                    // cuBLAS d_C+i with lda=nao accesses column i of C_rm.
+                    // In row-major, rows nocc..nao-1 of C start at d_C + nocc*nao (contiguous, shape nvir x nao).
+                    // half in memory: col-major (M_nao2bj, nao) == row-major (nao, M_nao2bj).
+                    // Ki in memory:   col-major (M_nao2bj, 1)   == row-major (1, M_nao2bj).
+                    // Li in memory:   col-major (M_naobj, nvir)  == row-major (nvir, M_naobj).
+                    // V  in memory:   col-major (bj, nvir)       == row-major (nvir, bj).
+
+                    // Step 2: Ki(1, M_nao2bj) = C_col_i^T(1, nao) * half_rm(nao, M_nao2bj)
+                    // Extract column i of C_rm to contiguous temp buffer
+                    std::vector<real_t> c_col_i(nao);
+                    for (int mu = 0; mu < nao; mu++) c_col_i[mu] = d_C[mu * nao + i];
+                    gpu::matrixMatrixProductRect(c_col_i.data(), d_half, d_Ki,
+                        1, (int)M_nao2bj, nao, false, false, false, 1.0);
+
+                    // Step 3: Li_rm(nvir, M_naobj) = C_vir_rm(nvir, nao) * Ki_rm(nao, M_naobj)
+                    // C_vir_rm = rows nocc..nao-1 of C_rm, at d_C + nocc*nao, shape (nvir, nao)
+                    gpu::matrixMatrixProductRect(d_C + (size_t)nocc * nao, d_Ki, d_Li,
+                        nvir, (int)M_naobj, nao, false, false, false, 1.0);
+
+                    // Step 4: V_rm(nvir, bj) = C_vir_rm(nvir, nao) * Li_a_rm(nao, bj)
+                    for (int a = 0; a < nvir; a++) {
+                        gpu::matrixMatrixProductRect(d_C + (size_t)nocc * nao,
+                            d_Li + (size_t)a * nao * bj,
+                            d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj,
+                            nvir, bj, nao, false, false, false, 1.0);
+                    }
+               }
             }
         }
 
         // Step 5: MP2 energy accumulation
-        size_t total = (size_t)nocc * nvir * nocc * nvir;
-        size_t local = 1024;
-        size_t global = ((total + local - 1) / local) * local;
-        workq.submit([&](sycl::handler& h) {
-            h.parallel_for(
-                sycl::nd_range<1>(global, local),
-                [=](sycl::nd_item<1> item) {
-                    mp2_stored_kernel_ovov_direct(
-                        item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
-                });
-        });
-/*
-+        mp2_stored_kernel_ovov_direct<<<(nocc*nvir*nocc*nvir + 1023)/1024, dim3(32,32)>>>(
-+            d_E, d_V, d_eps, nocc, nvir, j_start, bj);
-+        cudaDeviceSynchronize();
-*/
+        if (!gpu::gpu_available()) {
+            const size_t total_ovov = (size_t)nocc * nvir * nocc * nvir;
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t seq = 0; seq < total_ovov; seq++) {
+                int ia = (int)(seq / ((size_t)nocc * nvir));
+                int jb = (int)(seq % ((size_t)nocc * nvir));
+                int i = ia / nvir, a = ia % nvir;
+                int j = jb / nvir, b = jb % nvir;
+                int jj = j - j_start;
+                if (jj >= 0 && jj < bj) {
+                    double iajb = d_V[(size_t)i*nvir*nvir*bj + (size_t)a*nvir*bj + (size_t)b*bj + jj];
+                    double ibja = d_V[(size_t)i*nvir*nvir*bj + (size_t)b*nvir*bj + (size_t)a*bj + jj];
+                    cpu_E += iajb * (2.0*iajb - ibja) / (d_eps[i] + d_eps[j] - d_eps[nocc+a] - d_eps[nocc+b]);
+                }
+            }
+            *d_E += cpu_E;
+        } else {
+            size_t total = (size_t)nocc * nvir * nocc * nvir;
+            size_t local = 1024;
+            size_t global = ((total + local - 1) / local) * local;
+            workq.submit([&](sycl::handler& h) {
+                h.parallel_for(
+                    sycl::nd_range<1>(global, local),
+                    [=](sycl::nd_item<1> item) {
+                        mp2_stored_kernel_ovov_direct(
+                            item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
+                    });
+            }).wait();
+        }
     }
+
     real_t h_E = 0.0;
     workq.memcpy(&h_E, d_E, sizeof(real_t)).wait();
     std::cout << "h_E: " << std::setprecision(12) << h_E << std::endl;
@@ -2230,39 +2804,65 @@ real_t ERI_Direct_RHF::compute_mp2_energy() {
             const size_t M_naobj = (size_t)nao * bj;
 
             for (int i = 0; i < nocc; i++) {
-                // Step 2: K_i(nu*la*bj) = sum_mu C(mu,i) * H(mu, nu*la*bj)
-                //   Rank-1 contraction: K_i = C_col_i^T * H
-                //   cuBLAS: K_cm(nao^2*bj, 1) = H_cm(nao^2*bj, nao) * C_i_cm^T(nao, 1)
-                oneapi::mkl::blas::column_major::gemm(workq,
-                    oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                    M_nao2bj, 1, nao,
-                    alpha,
-                    d_half, M_nao2bj,
-                    d_C + i, nao,       // column i of C (row-major stride = nao)
-                    beta_zero,
-                    d_Ki, M_nao2bj);
-
-                // Step 3: L_i(a, la*bj) = sum_nu C_vir(nu,a) * K_i(nu, la*bj)
-                //   cuBLAS: L_cm(nao*bj, nvir) = K_cm(nao*bj, nao) * C_vir_cm^T(nao, nvir)
-                oneapi::mkl::blas::column_major::gemm(workq,
-                    oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                    M_naobj, nvir, nao,
-                    alpha,
-                    d_Ki, M_naobj,
-                    d_C + nocc, nao,    // C_vir: columns nocc..nao-1
-                    beta_zero,
-                    d_Li, M_naobj);
-
-                // Step 4: V_i(a, b, j~) = sum_la C_vir(la,b) * L_i(a, la, j~)
-                for (int a = 0; a < nvir; a++) {
+                if (gpu::gpu_available()) {
+                    // Step 2: K_i(nu*la*bj) = sum_mu C(mu,i) * H(mu, nu*la*bj)
+                    //   Rank-1 contraction: K_i = C_col_i^T * H
+                    //   cuBLAS: K_cm(nao^2*bj, 1) = H_cm(nao^2*bj, nao) * C_i_cm^T(nao, 1)
                     oneapi::mkl::blas::column_major::gemm(workq,
                         oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
-                        bj, nvir, nao,
+                        M_nao2bj, 1, nao,
                         alpha,
-                        d_Li + (size_t)a * nao * bj, bj,
-                        d_C + nocc, nao,
+                        d_half, M_nao2bj,
+                        d_C + i, nao,       // column i of C (row-major stride = nao)
                         beta_zero,
-                        d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
+                        d_Ki, M_nao2bj);
+
+                    // Step 3: L_i(a, la*bj) = sum_nu C_vir(nu,a) * K_i(nu, la*bj)
+                    //   cuBLAS: L_cm(nao*bj, nvir) = K_cm(nao*bj, nao) * C_vir_cm^T(nao, nvir)
+                    oneapi::mkl::blas::column_major::gemm(workq,
+                        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                        M_naobj, nvir, nao,
+                        alpha,
+                        d_Ki, M_naobj,
+                        d_C + nocc, nao,    // C_vir: columns nocc..nao-1
+                        beta_zero,
+                        d_Li, M_naobj);
+
+                    // Step 4: V_i(a, b, j~) = sum_la C_vir(la,b) * L_i(a, la, j~)
+                    for (int a = 0; a < nvir; a++) {
+                        oneapi::mkl::blas::column_major::gemm(workq,
+                            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans,
+                            bj, nvir, nao,
+                            alpha,
+                            d_Li + (size_t)a * nao * bj, bj,
+                            d_C + nocc, nao,
+                            beta_zero,
+                            d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj, bj);
+                    }
+                } else {
+                    // CPU fallback: cuBLAS col-major → row-major reinterpretation.
+                    // C_rm(nao, nao) row-major. half_rm(nao, M_nao2bj), Ki_rm(1, M_nao2bj),
+                    // Li_rm(nvir, M_naobj), V_rm(nvir, bj).
+                    // C_vir_rm = rows nocc..nao-1 of C_rm at d_C + nocc*nao, shape (nvir, nao).
+
+                    // Step 2: Ki(1, M_nao2bj) = C_col_i^T(1, nao) * half_rm(nao, M_nao2bj)
+                    // Extract column i of C_rm to contiguous temp buffer
+                    std::vector<real_t> c_col_i(nao);
+                    for (int mu = 0; mu < nao; mu++) c_col_i[mu] = d_C[mu * nao + i];
+                    gpu::matrixMatrixProductRect(c_col_i.data(), d_half, d_Ki,
+                        1, (int)M_nao2bj, nao, false, false, false, 1.0);
+
+                    // Step 3: Li_rm(nvir, M_naobj) = C_vir_rm(nvir, nao) * Ki_rm(nao, M_naobj)
+                    gpu::matrixMatrixProductRect(d_C + (size_t)nocc * nao, d_Ki, d_Li,
+                        nvir, (int)M_naobj, nao, false, false, false, 1.0);
+
+                    // Step 4: V_rm(nvir, bj) = C_vir_rm(nvir, nao) * Li_a_rm(nao, bj)
+                    for (int a = 0; a < nvir; a++) {
+                        gpu::matrixMatrixProductRect(d_C + (size_t)nocc * nao,
+                            d_Li + (size_t)a * nao * bj,
+                            d_V + (size_t)i * nvir * nvir * bj + (size_t)a * nvir * bj,
+                            nvir, bj, nao, false, false, false, 1.0);
+                    }
                 }
             }
         }
@@ -2271,23 +2871,37 @@ real_t ERI_Direct_RHF::compute_mp2_energy() {
         // V(i, a, b, j~) at d_V[i*nvir*nvir*bj + a*nvir*bj + b*bj + jj]
         // (ia|jb) = V[i][a][b][j-j_start]
         // E_MP2 += (ia|jb) * (2*(ia|jb) - (ib|ja)) / (eps_i + eps_j - eps_a - eps_b)
-        size_t total = (size_t)nocc * nvir * nocc * nvir;
-        size_t local = 256;
-        size_t global = ((total + local - 1) / local) * local;
+        if (!gpu::gpu_available()) {
+            const size_t total_ovov = (size_t)nocc * nvir * nocc * nvir;
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t seq = 0; seq < total_ovov; seq++) {
+                int ia = (int)(seq / ((size_t)nocc * nvir));
+                int jb = (int)(seq % ((size_t)nocc * nvir));
+                int i_d = ia / nvir, a_d = ia % nvir;
+                int j_d = jb / nvir, b_d = jb % nvir;
+                int jj = j_d - j_start;
+                if (jj >= 0 && jj < bj) {
+                    double iajb = d_V[(size_t)i_d*nvir*nvir*bj + (size_t)a_d*nvir*bj + (size_t)b_d*bj + jj];
+                    double ibja = d_V[(size_t)i_d*nvir*nvir*bj + (size_t)b_d*nvir*bj + (size_t)a_d*bj + jj];
+                    cpu_E += iajb * (2.0*iajb - ibja) / (d_eps[i_d] + d_eps[j_d] - d_eps[nocc+a_d] - d_eps[nocc+b_d]);
+                }
+            }
+            *d_E += cpu_E;
+        } else {
+            size_t total = (size_t)nocc * nvir * nocc * nvir;
+            size_t local = 256;
+            size_t global = ((total + local - 1) / local) * local;
 
-        workq.submit([&](sycl::handler& h) {
-            h.parallel_for(
-                sycl::nd_range<1>(global, local),
-                [=](sycl::nd_item<1> item) {
-                    mp2_stored_kernel_ovov_direct(
-                        item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
-                });
-        });
-/*
-+        mp2_stored_kernel_ovov_direct<<<(nocc*nvir*nocc*nvir + 1023)/1024, dim3(32,32)>>>(
-+            d_E, d_V, d_eps, nocc, nvir, j_start, bj);
-+        cudaDeviceSynchronize();
-*/
+            workq.submit([&](sycl::handler& h) {
+                h.parallel_for(
+                    sycl::nd_range<1>(global, local),
+                    [=](sycl::nd_item<1> item) {
+                        mp2_stored_kernel_ovov_direct(
+                            item, d_E, d_V, d_eps, nocc, nvir, j_start, bj);
+                    });
+            }).wait();
+        }
 
         std::cout << "  [Direct MP2] j_block " << j_start << ".." << j_start+bj-1
                   << " / " << nocc << " done" << std::endl;
@@ -2459,6 +3073,18 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
     }
     q_ct1.memset(d_mp3_energy, 0.0, sizeof(real_t) * 3).wait();
 
+    // Host brute-force MO integral lambda (for CPU fallback of naive kernels)
+    auto eri_bf_host = [&](const real_t* eri_ao, const real_t* C, int nb, int p, int q, int r, int s) -> double {
+        double sum = 0.0;
+        for (int mu = 0; mu < nb; mu++)
+            for (int nu = 0; nu < nb; nu++)
+                for (int la = 0; la < nb; la++)
+                    for (int si = 0; si < nb; si++)
+                        sum += C[(size_t)nb*mu+p] * C[(size_t)nb*nu+q] * C[(size_t)nb*la+r] * C[(size_t)nb*si+s]
+                             * eri_ao[idx4_to_1(nb, mu, nu, la, si)];
+        return sum;
+    };
+
     { // 4h2p term
         std::string str = "Computing MP3 (1/3) 4h2p term... ";
         PROFILE_ELAPSED_TIME(str);
@@ -2466,32 +3092,51 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         size_t occ = (size_t)num_occ;
         size_t vir = (size_t)(num_basis - num_occ);
         size_t total = (size_t)occ * occ * occ * occ * vir * vir;
-        const int num_blocks = (int)((total + num_threads - 1) / num_threads);
-//        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int l  = (int)(t % occ); t /= occ;
+                int k  = (int)(t % occ); t /= occ;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[a]-d_orbital_energies[b])
+                             * (d_orbital_energies[k]+d_orbital_energies[l]-d_orbital_energies[a]-d_orbital_energies[b]);
+                if (fabs(denom) > 1e-14) {
+                    double iajb = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,a,j,b);
+                    double ikjl = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,k,j,l);
+                    double kalb = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,a,l,b);
+                    double kbla = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,b,l,a);
+                    cpu_E += iajb*ikjl*(2.0*kalb-kbla) / denom;
+                }
+            }
+            d_mp3_energy[0] = cpu_E;
+        } else {
+            const int num_blocks = (int)((total + num_threads - 1) / num_threads);
+//            size_t shmem = (size_t)num_threads * sizeof(double);
 
-        /*
-        DPCT1049:9: The work-group size passed to the SYCL kernel may exceed the
-        limit. To get the device limit, query info::device::max_work_group_size.
-        Adjust the work-group size if needed.
-        */
-        {
-            gpu::require_fp64(q_ct1);
+            {
+                gpu::require_fp64(q_ct1);
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct5 = &d_mp3_energy[0];
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct5 = &d_mp3_energy[0];
 
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                              sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_naive_4h2p_kernel(item_ct1, d_eri, d_coefficient_matrix,
-                                              d_orbital_energies, num_basis,
-                                              num_occ, d_mp3_energy_ct5);
-                    });
-            });
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                  sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_naive_4h2p_kernel(item_ct1, d_eri, d_coefficient_matrix,
+                                                  d_orbital_energies, num_basis,
+                                                  num_occ, d_mp3_energy_ct5);
+                        });
+                });
+            }
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
     { // 2h4p term
         std::string str = "Computing MP3 (2/3) 2h4p term... ";
@@ -2500,32 +3145,51 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         size_t occ = (size_t)num_occ;
         size_t vir = (size_t)(num_basis - num_occ);
         size_t total = (size_t)occ * occ * vir * vir * vir * vir;
-        const int num_blocks = (int)((total + num_threads - 1) / num_threads);
-//        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int d_ = (int)(t % vir); t /= vir;
+                int c_ = (int)(t % vir); t /= vir;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_, c = num_occ+c_, d = num_occ+d_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[a]-d_orbital_energies[b])
+                             * (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[c]-d_orbital_energies[d]);
+                if (fabs(denom) > 1e-14) {
+                    double iajb = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,a,j,b);
+                    double acbd = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, a,c,b,d);
+                    double icjd = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,c,j,d);
+                    double idjc = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,d,j,c);
+                    cpu_E += iajb*acbd*(2.0*icjd-idjc) / denom;
+                }
+            }
+            d_mp3_energy[1] = cpu_E;
+        } else {
+            const int num_blocks = (int)((total + num_threads - 1) / num_threads);
+//            size_t shmem = (size_t)num_threads * sizeof(double);
+            {
+                gpu::require_fp64(q_ct1);
 
-        /*
-        DPCT1049:11: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct5 = &d_mp3_energy[1];
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct5 = &d_mp3_energy[1];
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                  sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_naive_2h4p_kernel(item_ct1, d_eri, d_coefficient_matrix,
+                                                 d_orbital_energies, num_basis,
+                                                  num_occ, d_mp3_energy_ct5);
+                        });
+                });
+            }
 
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                              sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_naive_2h4p_kernel(item_ct1, d_eri, d_coefficient_matrix,
-                                              d_orbital_energies, num_basis,
-                                              num_occ, d_mp3_energy_ct5);
-                    });
-            });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
     { // 3h3p term
         std::string str = "Computing MP3 (3/3) 3h3p term... ";
@@ -2534,32 +3198,52 @@ real_t mp3_naive(const real_t *d_eri, const real_t *d_coefficient_matrix,
         size_t occ = (size_t)num_occ;
         size_t vir = (size_t)(num_basis - num_occ);
         size_t total = (size_t)occ * occ * occ * vir * vir * vir;
-        const int num_blocks = (int)((total + num_threads - 1) / num_threads);
-//        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int c_ = (int)(t % vir); t /= vir;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int k  = (int)(t % occ); t /= occ;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_, c = num_occ+c_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[k]-d_orbital_energies[a]-d_orbital_energies[c])
+                             * (d_orbital_energies[k]+d_orbital_energies[j]-d_orbital_energies[b]-d_orbital_energies[c]);
+                if (fabs(denom) > 1e-14) {
+                    double iajb = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,a,j,b);
+                    double ijab = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, i,j,a,b);
+                    double kcia = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,c,i,a);
+                    double kaic = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,a,i,c);
+                    double kcjb = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,c,j,b);
+                    double kbjc = eri_bf_host(d_eri, d_coefficient_matrix, num_basis, k,b,j,c);
+                    cpu_E += ((2.0*iajb-ijab)*(2.0*kcia-kaic)*(2.0*kcjb-kbjc) - 3.0*ijab*kaic*kbjc) / denom;
+                }
+            }
+            d_mp3_energy[2] = cpu_E;
+        } else {
+            const int num_blocks = (int)((total + num_threads - 1) / num_threads);
+//            size_t shmem = (size_t)num_threads * sizeof(double);
+            {
+                gpu::require_fp64(q_ct1);
 
-        /*
-        DPCT1049:13: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct5 = &d_mp3_energy[2];
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct5 = &d_mp3_energy[2];
-
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                              sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_naive_3h3p_kernel(item_ct1, d_eri, d_coefficient_matrix,
-                                              d_orbital_energies, num_basis,
-                                              num_occ, d_mp3_energy_ct5);
-                    });
-            });
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                  sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_naive_3h3p_kernel(item_ct1, d_eri, d_coefficient_matrix,
+                                                  d_orbital_energies, num_basis,
+                                                  num_occ, d_mp3_energy_ct5);
+                        });
+                });
+            }
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
 
 
@@ -2776,20 +3460,43 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
         size_t total = (size_t)occ * occ * vir * vir;
         const int num_blocks = (int)((total + num_threads - 1) / num_threads);
 //        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            auto idx4 = [&](int p, int q, int r, int s) -> size_t {
+                return (((size_t)p*num_basis + q)*num_basis + r)*num_basis + s;
+            };
+            double cpu_E = 0.0;
+            int vir_i = num_basis - num_occ;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int b_ = (int)(t % vir_i); t /= vir_i;
+                int a_ = (int)(t % vir_i); t /= vir_i;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_;
+                double denom = d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[a]-d_orbital_energies[b];
+                if (fabs(denom) > 1e-14) {
+                    double iajb = d_eri_mo[idx4(i,a,j,b)];
+                    double ibja = d_eri_mo[idx4(i,b,j,a)];
+                    cpu_E += iajb*(2.0*iajb - ibja)/denom;
+                }
+            }
+            *d_mp2_energy = cpu_E;
+        } else {
+            {
+                gpu::require_fp64(q_ct1);
 
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                  sycl::range<1>(num_threads)),
+                    [=](sycl::nd_item<1> item_ct1) {
+                        mp2_moeri_kernel(item_ct1, d_eri_mo, d_orbital_energies, num_basis,
+                                         num_occ, d_mp2_energy);
+                    });
+            }
 
-            q_ct1.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                              sycl::range<1>(num_threads)),
-                [=](sycl::nd_item<1> item_ct1) {
-                    mp2_moeri_kernel(item_ct1, d_eri_mo, d_orbital_energies, num_basis,
-                                     num_occ, d_mp2_energy);
-                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
     real_t h_mp2_energy;
     q_ct1.memcpy(&h_mp2_energy, d_mp2_energy, sizeof(real_t)).wait();
@@ -2811,6 +3518,9 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
     q_ct1.memset(d_mp3_energy, 0.0, sizeof(real_t) * 3).wait();
     q_ct1.wait_and_throw();
 
+    auto idx4m = [&](int p, int q, int r, int s) -> size_t {
+        return (((size_t)p*num_basis + q)*num_basis + r)*num_basis + s;
+    };
     { // 4h2p term
         std::string str = "Computing MP3 (1/3) 4h2p term... ";
         PROFILE_ELAPSED_TIME(str);
@@ -2818,27 +3528,48 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
         size_t occ = (size_t)num_occ;
         size_t vir = (size_t)(num_basis - num_occ);
         size_t total = (size_t)occ * occ * occ * occ * vir * vir;
-        const int num_blocks = (int)((total + num_threads - 1) / num_threads);
-//        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int l  = (int)(t % occ); t /= occ;
+                int k  = (int)(t % occ); t /= occ;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[a]-d_orbital_energies[b])
+                             * (d_orbital_energies[k]+d_orbital_energies[l]-d_orbital_energies[a]-d_orbital_energies[b]);
+                if (fabs(denom) > 1e-14) {
+                    cpu_E += d_eri_mo[idx4m(i,a,j,b)] * d_eri_mo[idx4m(i,k,j,l)]
+                           * (2.0*d_eri_mo[idx4m(k,a,l,b)] - d_eri_mo[idx4m(k,b,l,a)]) / denom;
+                }
+            }
+            d_mp3_energy[0] = cpu_E;
+        } else {
+            const int num_blocks = (int)((total + num_threads - 1) / num_threads);
+//            size_t shmem = (size_t)num_threads * sizeof(double);
+            {
+                gpu::require_fp64(q_ct1);
 
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct4 = &d_mp3_energy[0];
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct4 = &d_mp3_energy[0];
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                          sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_moeri_4h2p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
+                                                  num_basis, num_occ,
+                                                  d_mp3_energy_ct4);
+                        });
+                });
+            }
 
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                                      sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_moeri_4h2p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
-                                              num_basis, num_occ,
-                                              d_mp3_energy_ct4);
-                    });
-            });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
     { // 2h4p term
         std::string str = "Computing MP3 (2/3) 2h4p term... ";
@@ -2847,27 +3578,48 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
         size_t occ = (size_t)num_occ;
         size_t vir = (size_t)(num_basis - num_occ);
         size_t total = (size_t)occ * occ * vir * vir * vir * vir;
-        const int num_blocks = (int)((total + num_threads - 1) / num_threads);
-//        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int d_ = (int)(t % vir); t /= vir;
+                int c_ = (int)(t % vir); t /= vir;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_, c = num_occ+c_, d = num_occ+d_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[a]-d_orbital_energies[b])
+                             * (d_orbital_energies[i]+d_orbital_energies[j]-d_orbital_energies[c]-d_orbital_energies[d]);
+                if (fabs(denom) > 1e-14) {
+                    cpu_E += d_eri_mo[idx4m(i,a,j,b)] * d_eri_mo[idx4m(a,c,b,d)]
+                           * (2.0*d_eri_mo[idx4m(i,c,j,d)] - d_eri_mo[idx4m(i,d,j,c)]) / denom;
+                }
+            }
+            d_mp3_energy[1] = cpu_E;
+        } else {
+            const int num_blocks = (int)((total + num_threads - 1) / num_threads);
+//            size_t shmem = (size_t)num_threads * sizeof(double);
+            {
+                gpu::require_fp64(q_ct1);
 
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct4 = &d_mp3_energy[1];
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct4 = &d_mp3_energy[1];
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                          sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_moeri_2h4p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
+                                                  num_basis, num_occ,
+                                                  d_mp3_energy_ct4);
+                        });
+                });
+            }
 
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                                      sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_moeri_2h4p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
-                                              num_basis, num_occ,
-                                              d_mp3_energy_ct4);
-                    });
-            });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
     { // 3h3p term
         std::string str = "Computing MP3 (3/3) 3h3p term... ";
@@ -2878,25 +3630,51 @@ real_t mp3_from_aoeri_via_full_moeri(const real_t *d_eri_ao,
         size_t total = (size_t)occ * occ * occ * vir * vir * vir;
         const int num_blocks = (int)((total + num_threads - 1) / num_threads);
 //        size_t shmem = (size_t)num_threads * sizeof(double);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E) schedule(dynamic)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int c_ = (int)(t % vir); t /= vir;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int k  = (int)(t % occ); t /= occ;
+                int j  = (int)(t % occ); t /= occ;
+                int i  = (int)(t % occ);
+                int a = num_occ+a_, b = num_occ+b_, c = num_occ+c_;
+                double denom = (d_orbital_energies[i]+d_orbital_energies[k]-d_orbital_energies[a]-d_orbital_energies[c])
+                             * (d_orbital_energies[k]+d_orbital_energies[j]-d_orbital_energies[b]-d_orbital_energies[c]);
+                if (fabs(denom) > 1e-14) {
+                    double iajb = d_eri_mo[idx4m(i,a,j,b)];
+                    double ijab = d_eri_mo[idx4m(i,j,a,b)];
+                    double kcia = d_eri_mo[idx4m(k,c,i,a)];
+                    double kaic = d_eri_mo[idx4m(k,a,i,c)];
+                    double kcjb = d_eri_mo[idx4m(k,c,j,b)];
+                    double kbjc = d_eri_mo[idx4m(k,b,j,c)];
+                    cpu_E += ((2.0*iajb-ijab)*(2.0*kcia-kaic)*(2.0*kcjb-kbjc) - 3.0*ijab*kaic*kbjc) / denom;
+                }
+            }
+            d_mp3_energy[2] = cpu_E;
+        } else {
+            {
+                gpu::require_fp64(q_ct1);
 
-        {
-            gpu::require_fp64(q_ct1);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    auto d_mp3_energy_ct4 = &d_mp3_energy[2];
 
-            q_ct1.submit([&](sycl::handler &cgh) {
-                auto d_mp3_energy_ct4 = &d_mp3_energy[2];
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
+                                          sycl::range<1>(num_threads)),
+                        [=](sycl::nd_item<1> item_ct1) {
+                            mp3_moeri_3h3p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
+                                                  num_basis, num_occ,
+                                                  d_mp3_energy_ct4);
+                        });
+                });
+            }
 
-                cgh.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads),
-                                      sycl::range<1>(num_threads)),
-                    [=](sycl::nd_item<1> item_ct1) {
-                        mp3_moeri_3h3p_kernel(item_ct1, d_eri_mo, d_orbital_energies,
-                                              num_basis, num_occ,
-                                              d_mp3_energy_ct4);
-                    });
-            });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
     }
 
 
@@ -2930,13 +3708,15 @@ double mp2_from_full_moeri(
     const double* d_C,        // device, size nao*nao, row-major (mu,p)
     const double* d_eps,      // device, size nao
     int nao,
-    int occ)
+    int occ,
+    int frozen)
 {
+    int active_occ = occ - frozen;
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
     int vir = nao - occ;
-    size_t total = (size_t)occ * (size_t)occ * (size_t)vir * (size_t)vir;
+    size_t total = (size_t)active_occ * (size_t)active_occ * (size_t)vir * (size_t)vir;
 
     double* d_E = tracked_syclMalloc<double>(1, workq);
     workq.memset(d_E, 0, sizeof(double)).wait();
@@ -2949,21 +3729,40 @@ double mp2_from_full_moeri(
         std::string str = "Computing MP2 energy from full MO ERI... ";
         PROFILE_ELAPSED_TIME(str);
 
-        /*
-        DPCT1049:30: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
-        {
-            gpu::require_fp64(workq);
+        if (!gpu::gpu_available()) {
+            double cpu_E = 0.0;
+            #pragma omp parallel for reduction(+:cpu_E)
+            for (size_t gid = 0; gid < total; gid++) {
+                size_t t = gid;
+                int b_ = (int)(t % vir); t /= vir;
+                int a_ = (int)(t % vir); t /= vir;
+                int j  = (int)(t % active_occ); t /= active_occ;
+                int i  = (int)(t % active_occ);
+                i += frozen;
+                j += frozen;
+                int a = occ + a_, b = occ + b_;
+                double denom = d_eps[i] + d_eps[j] - d_eps[a] - d_eps[b];
+                if (fabs(denom) > 1e-14) {
+                    size_t idx_iajb = (((size_t)i*nao + a)*nao + j)*nao + b;
+                    size_t idx_ibja = (((size_t)i*nao + b)*nao + j)*nao + a;
+                    double iajb = d_eri_mo[idx_iajb];
+                    double ibja = d_eri_mo[idx_ibja];
+                    cpu_E += iajb * (2.0 * iajb - ibja) / denom;
+                }
+            }
+            *d_E = cpu_E;
+        } else {
+            {
+                gpu::require_fp64(workq);
 
-            workq.parallel_for(
-                sycl::nd_range<1>(blocks * threads, threads),
-                [=](sycl::nd_item<1> item) {
-                    mp2_from_moeri_kernel(item, d_eri_mo, d_eps, nao, occ, d_E);
-                });
+                workq.parallel_for(
+                    sycl::nd_range<1>(blocks * threads, threads),
+                    [=](sycl::nd_item<1> item) {
+                        mp2_from_moeri_kernel(item, d_eri_mo, d_eps, nao, occ, d_E, frozen);
+                    });
+            }
+            workq.wait_and_throw();
         }
-        workq.wait_and_throw();
     }
 
     double h_E = 0.0;
@@ -3066,8 +3865,9 @@ double* d_ovov_in, double* d_ovov_out, const int num_occ, const int num_vir)
 
 template <class ReductionAcc>
 void contract_iajb_tensors(const sycl::nd_item<1> &item, ReductionAcc &sum,  // 4h2p, 2h4p, 3h3p
-    const int num_orbitals, const int num_occ, const int num_vir, double* g_int2e, 
-    double* g_s_ovov, double* g_mm1, double* g_mm2, double* g_mm3, double* g_mm4 )
+    const int num_orbitals, const int num_occ, const int num_vir, double* g_int2e,
+    double* g_s_ovov, double* g_mm1, double* g_mm2, double* g_mm3, double* g_mm4, double* g_E_3rd,
+    const int occ_start = 0)
 {
     const size_t ijab  = item.get_global_linear_id();
 
@@ -3084,8 +3884,8 @@ void contract_iajb_tensors(const sycl::nd_item<1> &item, ReductionAcc &sum,  // 
     const int b = ab % num_vir + num_occ;
 
     const double s_iajb = g_s_ovov[ovov2s(i, a, j, b, num_occ, num_vir)];
-    const double e_ijab = g_int2e[q2s(i, j, a, b, num_orbitals)];
-    const double e_iajb = g_int2e[q2s(i, a, j, b, num_orbitals)];
+    const double e_ijab = g_int2e[q2s(occ_start+i, occ_start+j, occ_start+a, occ_start+b, num_orbitals)];
+    const double e_iajb = g_int2e[q2s(occ_start+i, occ_start+a, occ_start+j, occ_start+b, num_orbitals)];
 
     double energy = 0.0;
 
@@ -3105,11 +3905,11 @@ void contract_iajb_tensors(const sycl::nd_item<1> &item, ReductionAcc &sum,  // 
 real_t mp3_from_aoeri_via_full_moeri_dgemm(
     real_t* d_eri_ao, const real_t* d_coefficient_matrix,
     const real_t* d_orbital_energies, const int num_basis, const int num_occ,
-    real_t* d_eri_mo_precomputed = nullptr)
+    real_t* d_eri_mo_precomputed = nullptr, int num_frozen = 0)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue(); 
+    sycl::queue& q_ct1 = gpu::GPUHandle::profqueue(); 
 //    dpct::device_info prop;
 //Ikei ignoring maximum check for a while. May need to add other restriction like local size.
     int device = 0;
@@ -3119,8 +3919,10 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     double* h_groundE_3rd = sycl::malloc_host<double>(1, q_ct1);
     q_ct1.memset(d_groundE_3rd, 0, sizeof(double)).wait();
 
-    const int num_vir = num_basis - num_occ;
-    printf("#orbitals_occ: %d, #orbitals_vir: %d\n", num_occ, num_vir);
+    const int full_occ = num_occ;                     // total occupied (including frozen)
+    const int active_occ = full_occ - num_frozen;      // active occupied (excluding frozen)
+    const int num_vir = num_basis - full_occ;
+    printf("#orbitals_occ: %d (active: %d, frozen: %d), #orbitals_vir: %d\n", full_occ, active_occ, num_frozen, num_vir);
 
     // Full MO ERI transformation
     double* d_eri_mo;
@@ -3140,15 +3942,15 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     }
 
     // MP2 energy from full MO ERI
-    real_t E_MP2 = mp2_from_full_moeri(d_eri_mo, d_coefficient_matrix, d_orbital_energies, num_basis, num_occ);
+    real_t E_MP2 = mp2_from_full_moeri(d_eri_mo, d_coefficient_matrix, d_orbital_energies, num_basis, num_occ, num_frozen);
     printf("MP2 energy from full MO ERI: %.12f\n", E_MP2);
     //return E_MP2;
 
-
-    const long long num_oooo = (long long)num_occ * num_occ * num_occ * num_occ;
+    // Tensor dimensions use active_occ (frozen core orbitals excluded)
+    const long long num_oooo = (long long)active_occ * active_occ * active_occ * active_occ;
     const long long num_vvvv = (long long)num_vir * num_vir * num_vir * num_vir;
-    const long long num_ovov = (long long)num_occ * num_vir * num_occ * num_vir;
-    const long long num_oovv = (long long)num_occ * num_occ * num_vir * num_vir;
+    const long long num_ovov = (long long)active_occ * num_vir * active_occ * num_vir;
+    const long long num_oovv = (long long)active_occ * active_occ * num_vir * num_vir;
     //printf("num_oooo: %lld\n", num_oooo);
     //printf("num_vvvv: %lld\n", num_vvvv);
     //printf("num_ovov: %lld\n", num_ovov);
@@ -3219,13 +4021,8 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
 //    dpct::event_ptr begin, end;
 //    begin = new sycl::event();
 //    end = new sycl::event();
-
+/*
 //    dpct::sync_barrier(begin);
-    /*
-    DPCT1049:32: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         gpu::require_fp64(q_ct1);
 
@@ -3237,11 +4034,6 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
                            });
                            });
     }
-    /*
-    DPCT1049:33: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         gpu::require_fp64(q_ct1);
 
@@ -3254,11 +4046,6 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
                            });
                            });
     }
-    /*
-    DPCT1049:34: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         gpu::require_fp64(q_ct1);
 
@@ -3273,6 +4060,89 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
                            });
     }
 //   dpct::sync_barrier(end);
+*/
+    if (!gpu::gpu_available()) {
+        // CPU fallback: tensorize_oooo, tensorize_vvvv, tensorize_ovov
+        const int num_orbitals = num_basis;
+        auto q2s_cpu = [&](int mu, int nu, int la, int si) -> size_t {
+            return ((size_t)num_orbitals*num_orbitals*num_orbitals)*mu + (size_t)num_orbitals*num_orbitals*nu + (size_t)num_orbitals*la + si;
+        };
+        // tensorize_oooo: active occ only, offset by num_frozen
+        const long long num_oooo_tot = (long long)active_occ*active_occ*active_occ*active_occ;
+        #pragma omp parallel for
+        for (long long ijkl = 0; ijkl < num_oooo_tot; ijkl++) {
+            int kl = ijkl % (active_occ*active_occ);
+            int ij = ijkl / (active_occ*active_occ);
+            int i=ij/active_occ, j=ij%active_occ, k=kl/active_occ, l=kl%active_occ;
+            d_oooo[ijkl] = d_eri_mo[q2s_cpu(num_frozen+i, num_frozen+k, num_frozen+j, num_frozen+l)];
+        }
+        // tensorize_vvvv: virtual indices start at full_occ
+        const long long num_vvvv_tot = (long long)num_vir*num_vir*num_vir*num_vir;
+        #pragma omp parallel for
+        for (long long abcd = 0; abcd < num_vvvv_tot; abcd++) {
+            int cd = abcd % (num_vir*num_vir);
+            int ab = abcd / (num_vir*num_vir);
+            int a=ab/num_vir+full_occ, b=ab%num_vir+full_occ;
+            int c=cd/num_vir+full_occ, d=cd%num_vir+full_occ;
+            d_vvvv[abcd] = d_eri_mo[q2s_cpu(a,c,b,d)];
+        }
+        // tensorize_ovov: active occ with num_frozen offset, virtual at full_occ
+        auto ovov2s_cpu = [&](int i, int a, int j, int b) -> size_t {
+            return (size_t)i*active_occ*num_vir*num_vir + (size_t)(a-active_occ)*active_occ*num_vir + (size_t)j*num_vir + (b-active_occ);
+        };
+        const long long num_ovov_tot = (long long)active_occ*num_vir*active_occ*num_vir;
+        #pragma omp parallel for
+        for (long long idx = 0; idx < num_ovov_tot; idx++) {
+            int jb = idx % (active_occ*num_vir);
+            int ia = idx / (active_occ*num_vir);
+            int i=ia/num_vir, a=ia%num_vir+active_occ;
+            int j=jb/num_vir, b=jb%num_vir+active_occ;
+            double iajb = d_eri_mo[q2s_cpu(num_frozen+i, num_frozen+a, num_frozen+j, num_frozen+b)];
+            double ibja = d_eri_mo[q2s_cpu(num_frozen+i, num_frozen+b, num_frozen+j, num_frozen+a)];
+            double eps_ijab = d_orbital_energies[num_frozen+i]+d_orbital_energies[num_frozen+j]-d_orbital_energies[num_frozen+a]-d_orbital_energies[num_frozen+b];
+            d_s_ovov[ovov2s_cpu(i,a,j,b)] = iajb / eps_ijab;
+            d_t_ovov[ovov2s_cpu(i,a,j,b)] = (2.0*iajb - ibja) / eps_ijab;
+        }
+    } else {
+//        dpct::sync_barrier(begin);
+        {
+            gpu::require_fp64(q_ct1);
+
+            e1 = q_ct1.submit([&](sycl::handler &h){
+                             h.parallel_for(sycl::nd_range<1>(blocks_oooo * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   tensorize_oooo(item_ct1, d_eri_mo, d_oooo, active_occ,
+                                                  num_vir, num_frozen);
+                               });
+                               });
+        }
+        {
+            gpu::require_fp64(q_ct1);
+
+            e2 = q_ct1.submit([&](sycl::handler &h){
+                             h.depends_on(e1);
+                             h.parallel_for(sycl::nd_range<1>(blocks_vvvv * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   tensorize_vvvv(item_ct1, d_eri_mo, d_vvvv, active_occ,
+                                                  num_vir, num_frozen);
+                               });
+                               });
+        }
+        {
+            gpu::require_fp64(q_ct1);
+
+            e3 = q_ct1.submit([&](sycl::handler &h){
+                             h.depends_on(std::vector<sycl::event>{e1, e2});
+                             h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   tensorize_ovov(item_ct1, d_eri_mo, d_orbital_energies,
+                                                  d_s_ovov, d_t_ovov, active_occ,
+                                                  num_vir, num_frozen);
+                               });
+                               });
+        }
+//       dpct::sync_barrier(end);
+    }
     e3.wait_and_throw();
     time_tensor =
         (e3.get_profiling_info<sycl::info::event_profiling::command_end>() -
@@ -3281,19 +4151,14 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
 
     const double alpha = 1.0;
     const double beta = 0.0;
-    const int num_oo = num_occ * num_occ;
+    const int num_oo = active_occ * active_occ;
     const int num_vv = num_vir * num_vir;
-    const int num_ov = num_occ * num_vir;
+    const int num_ov = active_occ * num_vir;
 //    dpct::blas::descriptor_ptr cublasH = NULL;
 //    cublasCreate(&cublasH);
 
 //    dpct::sync_barrier(begin);
-
-    /*
-    DPCT1049:35: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+/*
     {
         gpu::require_fp64(q_ct1);
 
@@ -3313,12 +4178,54 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     e_gemm1 = oneapi::mkl::blas::column_major::gemm( q_ct1,
         oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_vv, num_oo, num_oo,
         alpha, d_t_tmp, num_vv, d_oooo, num_oo, beta, d_mm1, num_vv);
+*/
+    sycl::event e_gemm1, e_gemm2, e_gemm3, e_gemm4;
 
-    /*
-    DPCT1049:36: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+    if (!gpu::gpu_available()) {
+        // CPU fallback: kalb2klab permutation
+        auto ovov2s_c = [&](int i, int a, int j, int b) -> size_t {
+            return (size_t)i*active_occ*num_vir*num_vir + (size_t)(a-active_occ)*active_occ*num_vir + (size_t)j*num_vir + (b-active_occ);
+        };
+        auto oovv2s_c = [&](int i, int j, int a, int b) -> size_t {
+            return (size_t)i*num_vir*num_vir*active_occ + (size_t)j*num_vir*num_vir + (size_t)(a-active_occ)*num_vir + (b-active_occ);
+        };
+        const long long num_ovov_p = (long long)active_occ*num_vir*active_occ*num_vir;
+        #pragma omp parallel for
+        for (long long kalb = 0; kalb < num_ovov_p; kalb++) {
+            int lb = kalb % (active_occ*num_vir);
+            int ka = kalb / (active_occ*num_vir);
+            int k=ka/num_vir, a=ka%num_vir+active_occ;
+            int l=lb/num_vir, b=lb%num_vir+active_occ;
+            d_t_tmp[oovv2s_c(k,l,a,b)] = d_t_ovov[ovov2s_c(k,a,l,b)];
+        }
+    } else {
+        {
+            gpu::require_fp64(q_ct1);
+
+            e1 = q_ct1.submit([&](sycl::handler &h){
+                           h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   kalb2klab(item_ct1, d_t_ovov, d_t_tmp, active_occ, num_vir);
+                               });
+                           });
+        }
+        e1.wait_and_throw();
+    }
+    if (gpu::gpu_available()) {
+//        cublasDgemm(cublasH, CUBLAS_OP_N, CUBLAS_OP_N, num_vv, num_oo, num_oo, 
+//                    &alpha, d_t_tmp, num_vv, d_oooo, num_oo, &beta, d_mm1, num_vv);
+
+
+        e_gemm1 = oneapi::mkl::blas::column_major::gemm( q_ct1,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_vv, num_oo, num_oo,
+            alpha, d_t_tmp, num_vv, d_oooo, num_oo, beta, d_mm1, num_vv);
+    } else {
+        // Col-major C = A * B → row-major: C_rm = B_rm * A_rm
+        // mm1_rm(oo, vv) = oooo_rm(oo, oo) * t_tmp_rm(oo, vv)
+        gpu::matrixMatrixProductRect(d_oooo, d_t_tmp, d_mm1,
+            num_oo, num_vv, num_oo, false, false, false, 1.0);
+    }
+/*
     {
         gpu::require_fp64(q_ct1);
 
@@ -3340,15 +4247,52 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     e_gemm2 = oneapi::mkl::blas::column_major::gemm(q_ct1,
         oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_oo, num_vv, num_vv,
         alpha, d_t_tmp, num_oo, d_vvvv, num_vv, beta, d_mm2, num_oo, {e1});
+*/
+    if (!gpu::gpu_available()) {
+        // CPU fallback: icjd2cdij permutation
+        auto ovov2s_c = [&](int i, int a, int j, int b) -> size_t {
+            return (size_t)i*active_occ*num_vir*num_vir + (size_t)(a-active_occ)*active_occ*num_vir + (size_t)j*num_vir + (b-active_occ);
+        };
+        auto vvoo2s_c = [&](int c, int d, int i, int j) -> size_t {
+            return (size_t)(c-active_occ)*active_occ*active_occ*num_vir + (size_t)(d-active_occ)*active_occ*active_occ + (size_t)i*active_occ + j;
+        };
+        const long long num_ovov_p = (long long)active_occ*num_vir*active_occ*num_vir;
+        #pragma omp parallel for
+        for (long long icjd = 0; icjd < num_ovov_p; icjd++) {
+            int jd = icjd % (active_occ*num_vir);
+            int ic = icjd / (active_occ*num_vir);
+            int i=ic/num_vir, c=ic%num_vir+active_occ;
+            int j=jd/num_vir, d=jd%num_vir+active_occ;
+            d_t_tmp[vvoo2s_c(c,d,i,j)] = d_t_ovov[ovov2s_c(i,c,j,d)];
+        }
+    } else {
+        {
+            gpu::require_fp64(q_ct1);
+
+            e2 = q_ct1.submit([&](sycl::handler &h){
+                           h.depends_on(e_gemm1);
+
+                           h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   icjd2cdij(item_ct1, d_t_ovov, d_t_tmp, active_occ, num_vir);
+                               });
+                           });
+        }
+    }
+    if (gpu::gpu_available()) {
+    e_gemm2 = oneapi::mkl::blas::column_major::gemm(q_ct1,
+        oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_oo, num_vv, num_vv,
+        alpha, d_t_tmp, num_oo, d_vvvv, num_vv, beta, d_mm2, num_oo, {e1});
+    } else {
+        // mm2_rm(vv, oo) = vvvv_rm(vv, vv) * t_tmp_rm(vv, oo)
+        gpu::matrixMatrixProductRect(d_vvvv, d_t_tmp, d_mm2,
+            num_vv, num_oo, num_vv, false, false, false, 1.0);
+    }
+/*
     e_gemm3 = oneapi::mkl::blas::column_major::gemm(q_ct1,
         oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans, num_ov, num_ov, num_ov,
         alpha, d_t_ovov, num_ov, d_t_ovov, num_ov, beta, d_mm3, num_ov, {e_gemm2});
 
-    /*
-    DPCT1049:37: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         gpu::require_fp64(q_ct1);
 
@@ -3359,11 +4303,6 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
                            });
                     });
     }
-    /*
-    DPCT1049:38: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         gpu::require_fp64(q_ct1);
 
@@ -3380,7 +4319,74 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     e_gemm4 = oneapi::mkl::blas::column_major::gemm(q_ct1,
         oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_ov, num_ov, num_ov,
         alpha, d_s_tmp2, num_ov, d_s_tmp1, num_ov, beta, d_mm4, num_ov, {e4});
+*/
+    if (gpu::gpu_available()) {
+        e_gemm3 = oneapi::mkl::blas::column_major::gemm(q_ct1,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::trans, num_ov, num_ov, num_ov,
+            alpha, d_t_ovov, num_ov, d_t_ovov, num_ov, beta, d_mm3, num_ov, {e_gemm2});
+    } else {
+        // Col-major C = A * B^T → row-major: C_rm = B_rm^T * A_rm
+        // mm3_rm(ov, ov) = t_ovov_rm^T(ov, ov) * t_ovov_rm(ov, ov)
+        gpu::matrixMatrixProductRect(d_t_ovov, d_t_ovov, d_mm3,
+            num_ov, num_ov, num_ov, true, false, false, 1.0);
+    }
 
+    if (!gpu::gpu_available()) {
+        // CPU fallback: kaic2iakc and kbjc2kcjb permutations
+        auto ovov2s_c = [&](int i, int a, int j, int b) -> size_t {
+            return (size_t)i*active_occ*num_vir*num_vir + (size_t)(a-active_occ)*active_occ*num_vir + (size_t)j*num_vir + (b-active_occ);
+        };
+        const long long num_ovov_p = (long long)active_occ*num_vir*active_occ*num_vir;
+        #pragma omp parallel for
+        for (long long kaic = 0; kaic < num_ovov_p; kaic++) {
+            int ic = kaic % (active_occ*num_vir);
+            int ka = kaic / (active_occ*num_vir);
+            int k=ka/num_vir, a=ka%num_vir+active_occ;
+            int i=ic/num_vir, c=ic%num_vir+active_occ;
+            d_s_tmp1[ovov2s_c(i,a,k,c)] = d_s_ovov[ovov2s_c(k,a,i,c)];
+        }
+        #pragma omp parallel for
+        for (long long kbjc = 0; kbjc < num_ovov_p; kbjc++) {
+            int jc = kbjc % (active_occ*num_vir);
+            int kb = kbjc / (active_occ*num_vir);
+            int k=kb/num_vir, b=kb%num_vir+active_occ;
+            int j=jc/num_vir, c=jc%num_vir+active_occ;
+            d_s_tmp2[ovov2s_c(k,c,j,b)] = d_s_ovov[ovov2s_c(k,b,j,c)];
+        }
+    } else {
+        {
+            gpu::require_fp64(q_ct1);
+
+            e3 = q_ct1.submit([&](sycl::handler &h){
+                        h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   kaic2iakc(item_ct1, d_s_ovov, d_s_tmp1, active_occ, num_vir);
+                               });
+                        });
+        }
+        {
+            gpu::require_fp64(q_ct1);
+
+            e4 = q_ct1.submit([&](sycl::handler &h){
+                        h.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                               [=](sycl::nd_item<1> item_ct1) {
+                                   kbjc2kcjb(item_ct1, d_s_ovov, d_s_tmp2, active_occ, num_vir);
+                               });
+                        });
+        }
+//        cudaDeviceSynchronize();
+    }
+    if (gpu::gpu_available()) {
+        e_gemm4 = oneapi::mkl::blas::column_major::gemm(q_ct1,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans, num_ov, num_ov, num_ov,
+            alpha, d_s_tmp2, num_ov, d_s_tmp1, num_ov, beta, d_mm4, num_ov, {e4});
+    } else {
+        // mm4_rm(ov, ov) = s_tmp1_rm(ov, ov) * s_tmp2_rm(ov, ov)
+        gpu::matrixMatrixProductRect(d_s_tmp1, d_s_tmp2, d_mm4,
+            num_ov, num_ov, num_ov, false, false, false, 1.0);
+    }
+
+//    if (cublasH) cublasDestroy(cublasH);
 //    dpct::sync_barrier(end);
 //    end->wait_and_throw();
     e_gemm4.wait_and_throw();
@@ -3390,11 +4396,7 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
     printf("dgemm: %.2f [msec]\n", time_dgemm);
 
 //    dpct::sync_barrier(begin);
-    /*
-    DPCT1049:39: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
+/*
     {
         gpu::require_fp64(q_ct1);
 
@@ -3409,6 +4411,56 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
                                          d_s_ovov, d_mm1, d_mm2, d_mm3, d_mm4);
                                  });
         });
+    }
+*/
+    if (!gpu::gpu_available()) {
+        // CPU fallback: contract_iajb_tensors (4h2p + 2h4p + 3h3p reduction)
+        const int num_orbitals = num_basis;
+        auto q2s_c = [&](int mu, int nu, int la, int si) -> size_t {
+            return ((size_t)num_orbitals*num_orbitals*num_orbitals)*mu + (size_t)num_orbitals*num_orbitals*nu + (size_t)num_orbitals*la + si;
+        };
+        auto ovov2s_c = [&](int i, int a, int j, int b) -> size_t {
+            return (size_t)i*active_occ*num_vir*num_vir + (size_t)(a-active_occ)*active_occ*num_vir + (size_t)j*num_vir + (b-active_occ);
+        };
+        auto oovv2s_c = [&](int i, int j, int a, int b) -> size_t {
+            return (size_t)i*num_vir*num_vir*active_occ + (size_t)j*num_vir*num_vir + (size_t)(a-active_occ)*num_vir + (b-active_occ);
+        };
+        auto vvoo2s_c = [&](int c, int d, int i, int j) -> size_t {
+            return (size_t)(c-active_occ)*active_occ*active_occ*num_vir + (size_t)(d-active_occ)*active_occ*active_occ + (size_t)i*active_occ + j;
+        };
+        const long long num_oovv_tot = (long long)active_occ*active_occ*num_vir*num_vir;
+        double cpu_E3 = 0.0;
+        #pragma omp parallel for reduction(+:cpu_E3)
+        for (long long ijab = 0; ijab < num_oovv_tot; ijab++) {
+            int ab = ijab % (num_vir*num_vir);
+            int ij = ijab / (num_vir*num_vir);
+            int i=ij/active_occ, j=ij%active_occ;
+            int a=ab/num_vir+active_occ, b=ab%num_vir+active_occ;
+            double s_iajb = d_s_ovov[ovov2s_c(i,a,j,b)];
+            double e_ijab = d_eri_mo[q2s_c(num_frozen+i, num_frozen+j, num_frozen+a, num_frozen+b)];
+            double e_iajb = d_eri_mo[q2s_c(num_frozen+i, num_frozen+a, num_frozen+j, num_frozen+b)];
+            double energy = s_iajb * (d_mm1[oovv2s_c(i,j,a,b)] + d_mm2[vvoo2s_c(a,b,i,j)]);
+            energy += (2.0*e_iajb - e_ijab) * d_mm3[ovov2s_c(i,a,j,b)];
+            energy += (-3.0) * e_ijab * d_mm4[ovov2s_c(i,a,j,b)];
+            cpu_E3 += energy;
+        }
+        *d_groundE_3rd += cpu_E3;
+    } else {
+        {
+            gpu::require_fp64(q_ct1);
+
+            e1 = q_ct1.submit([&](sycl::handler &cgh) {
+                auto red = sycl::reduction(d_groundE_3rd, sycl::plus<double>());
+
+                cgh.parallel_for(sycl::nd_range<1>(blocks_ovov * threads, threads),
+                                 red,
+                                 [=](sycl::nd_item<1> item, auto &sum){
+                                     contract_iajb_tensors( item, sum,
+                                             num_basis, active_occ, num_vir, d_eri_mo,
+                                             d_s_ovov, d_mm1, d_mm2, d_mm3, d_mm4, d_groundE_3rd, num_frozen);
+                                     });
+            });
+        }
     }
 //    dpct::sync_barrier(end);
 //    end->wait_and_throw();
@@ -3461,10 +4513,11 @@ real_t mp3_from_aoeri_via_full_moeri_dgemm(
 
 //////////////////////////////////////////////////////////////////////////////////////// MP3 energy calculation
 
-static real_t compute_mp3_energy_impl(RHF& rhf, real_t* d_eri, real_t* d_eri_mo_precomputed = nullptr) {
+real_t compute_mp3_energy_impl(RHF& rhf, real_t* d_eri, real_t* d_eri_mo_precomputed = nullptr) {
 
     PROFILE_FUNCTION();
 
+    const int num_frozen = rhf.get_num_frozen_core();
     const int num_occ = rhf.get_num_electrons() / 2;
     const int num_basis = rhf.get_num_basis();
     DeviceHostMatrix<real_t>& coefficient_matrix = rhf.get_coefficient_matrix();
@@ -3472,7 +4525,7 @@ static real_t compute_mp3_energy_impl(RHF& rhf, real_t* d_eri, real_t* d_eri_mo_
     const real_t* d_C = coefficient_matrix.device_ptr();
     const real_t* d_eps = orbital_energies.device_ptr();
 
-    real_t E_MP3 = mp3_from_aoeri_via_full_moeri_dgemm(d_eri, d_C, d_eps, num_basis, num_occ, d_eri_mo_precomputed);
+    real_t E_MP3 = mp3_from_aoeri_via_full_moeri_dgemm(d_eri, d_C, d_eps, num_basis, num_occ, d_eri_mo_precomputed, num_frozen);
 
     std::cout << "MP3 energy: " << E_MP3 << " Hartree" << std::endl;
 
@@ -3480,6 +4533,12 @@ static real_t compute_mp3_energy_impl(RHF& rhf, real_t* d_eri, real_t* d_eri_mo_
 }
 
 real_t ERI_Stored_RHF::compute_mp3_energy() {
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+        real_t result = compute_mp3_energy_impl(rhf_, nullptr, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
     return compute_mp3_energy_impl(rhf_, eri_matrix_.device_ptr());
 }
 
@@ -3503,6 +4562,14 @@ real_t ERI_Direct_RHF::compute_mp3_energy() {
     PROFILE_FUNCTION();
     const int nao = rhf_.get_num_basis();
 
+    // CPU fallback or frozen core: reuse stored MP3 path via build_mo_eri
+    if (!gpu::gpu_available() || rhf_.get_num_frozen_core() > 0) {
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), nao);
+        real_t result = compute_mp3_energy_impl(rhf_, nullptr, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
+
     // Determine block_s from available GPU memory
     sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
     size_t free_mem = 0, total_mem = 0;
@@ -3518,6 +4585,14 @@ real_t ERI_Direct_RHF::compute_mp3_energy() {
 real_t ERI_Hash_RHF::compute_mp3_energy() {
     PROFILE_FUNCTION();
     const int nao = rhf_.get_num_basis();
+
+    // CPU fallback or frozen core: reuse stored MP3 path via build_mo_eri
+    if (!gpu::gpu_available() || rhf_.get_num_frozen_core() > 0) {
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), nao);
+        real_t result = compute_mp3_energy_impl(rhf_, nullptr, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
 
    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
     size_t free_mem = 0, total_mem = 0;
@@ -3600,6 +4675,52 @@ real_t T_ijab(const real_t* __restrict__ t_ia, const real_t* __restrict__ t_ijab
 
     return sum;
 }
+
+// ============================================================
+//  Host-side helper functions for CPU fallback paths
+// ============================================================
+namespace cpu_helpers {
+
+static inline size_t idx4_to_1_host(int num_basis, int mu, int nu, int la, int si) {
+    return (((size_t(mu) * num_basis + nu) * num_basis + la) * num_basis + si);
+}
+
+static inline real_t antisym_eri_host(const real_t* eri_mo, int num_basis, int p, int q, int r, int s) {
+    real_t prqs = ((p % 2) == (r % 2) && (q % 2) == (s % 2)) ? eri_mo[idx4_to_1_host(num_basis, p / 2, r / 2, q / 2, s / 2)] : 0.0;
+    real_t psqr = ((p % 2) == (s % 2) && (q % 2) == (r % 2)) ? eri_mo[idx4_to_1_host(num_basis, p / 2, s / 2, q / 2, r / 2)] : 0.0;
+    return prqs - psqr;
+}
+
+static inline real_t t1_host(const real_t* t_ia, int num_spin_occ, int num_spin_vir, int i, int a_) {
+    return t_ia[i * num_spin_vir + a_];
+}
+
+static inline real_t t2_host(const real_t* t_ijab, int num_spin_occ, int num_spin_vir, int i, int j, int a_, int b_) {
+    return t_ijab[(i * num_spin_occ + j) * num_spin_vir * num_spin_vir + (a_ * num_spin_vir + b_)];
+}
+
+static inline real_t U_ijab_host(const real_t* t_ia, const real_t* t_ijab, int num_spin_occ, int num_spin_vir, int i, int j, int a_, int b_) {
+    real_t sum = t2_host(t_ijab, num_spin_occ, num_spin_vir, i, j, a_, b_);
+    real_t t_ia_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, a_);
+    real_t t_jb_val = t1_host(t_ia, num_spin_occ, num_spin_vir, j, b_);
+    real_t t_ib_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, b_);
+    real_t t_ja_val = t1_host(t_ia, num_spin_occ, num_spin_vir, j, a_);
+    sum += 0.5 * (t_ia_val * t_jb_val - t_ib_val * t_ja_val);
+    return sum;
+}
+
+static inline real_t T_ijab_host(const real_t* t_ia, const real_t* t_ijab, int num_spin_occ, int num_spin_vir, int i, int j, int a_, int b_) {
+    real_t sum = t2_host(t_ijab, num_spin_occ, num_spin_vir, i, j, a_, b_);
+    real_t t_ia_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, a_);
+    real_t t_jb_val = t1_host(t_ia, num_spin_occ, num_spin_vir, j, b_);
+    sum += t_ia_val * t_jb_val;
+    real_t t_ib_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, b_);
+    real_t t_ja_val = t1_host(t_ia, num_spin_occ, num_spin_vir, j, a_);
+    sum -= t_ib_val * t_ja_val;
+    return sum;
+}
+
+} // namespace cpu_helpers
 
 void compute_F_ae_kernel(const sycl::nd_item<1> item_ct1,
                                     const real_t* __restrict__ d_eri_mo,
@@ -4330,6 +5451,7 @@ void compute_t_amplitude(const real_t* __restrict__ d_eri_mo,
                             real_t* __restrict__ W_abef,
                             real_t* __restrict__ W_mbej)
 {
+    using namespace cpu_helpers;
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
@@ -4339,96 +5461,256 @@ void compute_t_amplitude(const real_t* __restrict__ d_eri_mo,
         std::string str = "Computing F_ae intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_vir * num_spin_vir;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_F_ae_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                    num_spin_occ, num_spin_vir, F_ae);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_vir * num_spin_vir;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int e_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int a_ = (int)(t % num_spin_vir);
+                int e = num_spin_occ + e_;
+                int a = num_spin_occ + a_;
+                real_t sum = 0.0;
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                        int f = num_spin_occ + f_;
+                        sum += antisym_eri_host(d_eri_mo, num_basis, m, a, f, e) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, f_);
+                    }
+                }
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    for (int n = 0; n < num_spin_occ; ++n) {
+                        for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                            int f = num_spin_occ + f_;
+                            sum -= 0.5 * antisym_eri_host(d_eri_mo, num_basis, m, n, e, f) * U_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, m, n, a_, f_);
+                        }
+                    }
+                }
+                F_ae[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_vir * num_spin_vir;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_F_ae_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                        num_spin_occ, num_spin_vir, F_ae);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
     { // F_mi
         std::string str = "Computing F_mi intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_occ;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_F_mi_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                    num_spin_occ, num_spin_vir, F_mi);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int i = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int m = (int)(t % num_spin_occ);
+                real_t sum = 0.0;
+                for (int n = 0; n < num_spin_occ; ++n) {
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                        int e = num_spin_occ + e_;
+                        sum += antisym_eri_host(d_eri_mo, num_basis, m, n, i, e) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, n, e_);
+                    }
+                }
+                for (int n = 0; n < num_spin_occ; ++n) {
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                        for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                            int e = num_spin_occ + e_;
+                            int f = num_spin_occ + f_;
+                            sum += 0.5 * antisym_eri_host(d_eri_mo, num_basis, m, n, e, f) * U_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, i, n, e_, f_);
+                        }
+                    }
+                }
+                F_mi[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_F_mi_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                        num_spin_occ, num_spin_vir, F_mi);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
     { // F_me
         std::string str = "Computing F_me intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_vir;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_F_me_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                    num_spin_occ, num_spin_vir, F_me);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int e_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int m = (int)(t % num_spin_occ);
+                int e = num_spin_occ + e_;
+                real_t sum = 0.0;
+                for (int n = 0; n < num_spin_occ; ++n) {
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                        int f = num_spin_occ + f_;
+                        sum += antisym_eri_host(d_eri_mo, num_basis, m, n, e, f) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, n, f_);
+                    }
+                }
+                F_me[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_F_me_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                        num_spin_occ, num_spin_vir, F_me);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
     { // W_mnij
         std::string str = "Computing W_mnij intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ * num_spin_occ;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_W_mnij_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                      num_spin_occ, num_spin_vir, W_mnij);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ * num_spin_occ;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int j = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int i = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int n = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int m = (int)(t % num_spin_occ);
+                real_t sum = antisym_eri_host(d_eri_mo, num_basis, m, n, i, j);
+                for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                    int e = num_spin_occ + e_;
+                    sum += antisym_eri_host(d_eri_mo, num_basis, m, n, i, e) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, e_);
+                    sum -= antisym_eri_host(d_eri_mo, num_basis, m, n, j, e) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, i, e_);
+                }
+                for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                        int e = num_spin_occ + e_;
+                        int f = num_spin_occ + f_;
+                        sum += 0.25 * antisym_eri_host(d_eri_mo, num_basis, m, n, e, f) * T_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, i, j, e_, f_);
+                    }
+                }
+                W_mnij[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ * num_spin_occ;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_W_mnij_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                          num_spin_occ, num_spin_vir, W_mnij);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
     { // W_abef
         std::string str = "Computing W_abef intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_vir * num_spin_vir * num_spin_vir * num_spin_vir;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_W_abef_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                      num_spin_occ, num_spin_vir, W_abef);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_vir * num_spin_vir * num_spin_vir * num_spin_vir;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int f_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int e_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int a_ = (int)(t % num_spin_vir);
+                int a = num_spin_occ + a_;
+                int b = num_spin_occ + b_;
+                int e = num_spin_occ + e_;
+                int f = num_spin_occ + f_;
+                real_t sum = antisym_eri_host(d_eri_mo, num_basis, a, b, e, f);
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    sum -= antisym_eri_host(d_eri_mo, num_basis, a, m, e, f) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, b_);
+                    sum += antisym_eri_host(d_eri_mo, num_basis, b, m, e, f) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, a_);
+                }
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    for (int n = 0; n < num_spin_occ; ++n) {
+                        sum += 0.25 * antisym_eri_host(d_eri_mo, num_basis, m, n, e, f) * T_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, m, n, a_, b_);
+                    }
+                }
+                W_abef[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_vir * num_spin_vir * num_spin_vir * num_spin_vir;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_W_abef_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                          num_spin_occ, num_spin_vir, W_abef);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;   
     }
     { // W_mbej
         std::string str = "Computing W_mbej intermediate... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_vir * num_spin_vir * num_spin_occ;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_W_mbej_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
-                                      num_spin_occ, num_spin_vir, W_mbej);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir * num_spin_vir * num_spin_occ;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int e_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int m  = (int)(t % num_spin_occ);
+                int e = num_spin_occ + e_;
+                int b = num_spin_occ + b_;
+                real_t sum = antisym_eri_host(d_eri_mo, num_basis, m, b, e, j);
+                for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                    int f = num_spin_occ + f_;
+                    sum += antisym_eri_host(d_eri_mo, num_basis, m, b, e, f) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, f_);
+                }
+                for (int n = 0; n < num_spin_occ; ++n) {
+                    sum -= antisym_eri_host(d_eri_mo, num_basis, m, n, e, j) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, n, b_);
+                }
+                for (int n = 0; n < num_spin_occ; ++n) {
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                        int f = num_spin_occ + f_;
+                        real_t mnef = antisym_eri_host(d_eri_mo, num_basis, m, n, e, f);
+                        real_t t_jnfb = t2_host(t_ijab_old, num_spin_occ, num_spin_vir, j, n, f_, b_);
+                        real_t t_jf = t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, f_);
+                        real_t t_nb = t1_host(t_ia_old, num_spin_occ, num_spin_vir, n, b_);
+                        sum -= mnef * (0.5 * t_jnfb + t_jf * t_nb);
+                    }
+                }
+                W_mbej[gid] = sum;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir * num_spin_vir * num_spin_occ;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_W_mbej_kernel(item_ct1, d_eri_mo, t_ia_old, t_ijab_old, num_basis,
+                                          num_spin_occ, num_spin_vir, W_mbej);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
     // Compute t_ia and t_ijab amplitudes
@@ -4436,39 +5718,172 @@ void compute_t_amplitude(const real_t* __restrict__ d_eri_mo,
         std::string str = "Computing t_ia amplitudes... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_vir;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        {
-            gpu::require_fp64(q_ct1);
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir;
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int a_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int i  = (int)(t % num_spin_occ);
+                int a = num_spin_occ + a_;
+                if ((a_ % 2) != (i % 2)) { t_ia_new[gid] = 0.0; continue; }
+                real_t numerator = 0.0;
+                for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                    numerator += F_ae[a_ * num_spin_vir + e_] * t1_host(t_ia_old, num_spin_occ, num_spin_vir, i, e_);
+                for (int m = 0; m < num_spin_occ; ++m)
+                    numerator -= F_mi[m * num_spin_occ + i] * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, a_);
+                for (int m = 0; m < num_spin_occ; ++m)
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                        numerator += F_me[m * num_spin_vir + e_] * t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, m, a_, e_);
+                for (int n = 0; n < num_spin_occ; ++n)
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                        int f = num_spin_occ + f_;
+                        numerator -= antisym_eri_host(d_eri_mo, num_basis, n, a, i, f) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, n, f_);
+                    }
+                for (int m = 0; m < num_spin_occ; ++m)
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                        for (int f_ = 0; f_ < num_spin_vir; ++f_) {
+                            int e = num_spin_occ + e_;
+                            int f = num_spin_occ + f_;
+                            numerator -= 0.5 * antisym_eri_host(d_eri_mo, num_basis, m, a, e, f) * t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, m, e_, f_);
+                        }
+                for (int m = 0; m < num_spin_occ; ++m)
+                    for (int n = 0; n < num_spin_occ; ++n)
+                        for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                            int e = num_spin_occ + e_;
+                            numerator -= 0.5 * antisym_eri_host(d_eri_mo, num_basis, n, m, e, i) * t2_host(t_ijab_old, num_spin_occ, num_spin_vir, m, n, a_, e_);
+                        }
+                double denom = d_eps[i / 2] - d_eps[a / 2];
+                t_ia_new[gid] = (fabs(denom) > 1e-14) ? numerator / denom : 0.0;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_vir;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            {
+                gpu::require_fp64(q_ct1);
 
-            q_ct1.parallel_for(
-                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-                [=](sycl::nd_item<1> item_ct1) {
-                    compute_t_ia_kernel(item_ct1, d_eri_mo, d_eps, t_ia_old, t_ijab_old,
-                                        F_ae, F_mi, F_me, num_basis,
-                                        num_spin_occ, num_spin_vir, t_ia_new);
-                });
+                q_ct1.parallel_for(
+                    sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                    [=](sycl::nd_item<1> item_ct1) {
+                        compute_t_ia_kernel(item_ct1, d_eri_mo, d_eps, t_ia_old, t_ijab_old,
+                                            F_ae, F_mi, F_me, num_basis,
+                                            num_spin_occ, num_spin_vir, t_ia_new);
+                    });
+            }
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         }
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
         computed_intermediates++;
     }
     { // t_ijab_new
         std::string str = "Computing t_ijab amplitudes... " + std::to_string(computed_intermediates+1) + "/" + std::to_string(num_intermediates);
         PROFILE_ELAPSED_TIME(str);
 
-        const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
-        const int num_threads = 256;
-        const int num_blocks = (total + num_threads - 1) / num_threads;
-        q_ct1.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                compute_t_ijab_kernel(item_ct1, d_eri_mo, d_eps, t_ia_old, t_ijab_old,
-                                      F_ae, F_mi, F_me, W_mnij, W_abef, W_mbej,
-                                      num_basis, num_spin_occ, num_spin_vir,
-                                      t_ijab_new);
-            });
-        q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        if (!gpu::gpu_available()) {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+            // Zero out t_ijab_new first (elements skipped by the loop need to be zero)
+            std::memset(t_ijab_new, 0, total * sizeof(real_t));
+            #pragma omp parallel for schedule(dynamic)
+            for (size_t gid = 0; gid < total; ++gid) {
+                size_t t = gid;
+                int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int a_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+                int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
+                int i  = (int)(t % num_spin_occ);
+                int a = num_spin_occ + a_;
+                int b = num_spin_occ + b_;
+                if (j <= i || b_ <= a_) continue;
+                if (((i % 2) + (j % 2)) != ((a_ % 2) + (b_ % 2))) continue;
+
+                real_t numerator = antisym_eri_host(d_eri_mo, num_basis, i, j, a, b);
+
+                // sum over e (F_ae terms)
+                for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                    real_t sum2 = F_ae[b_ * num_spin_vir + e_];
+                    for (int m = 0; m < num_spin_occ; ++m)
+                        sum2 -= 0.5 * F_me[m * num_spin_vir + e_] * t_ia_old[m * num_spin_vir + b_];
+                    numerator += t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, j, a_, e_) * sum2;
+                    real_t sum2_asym = F_ae[a_ * num_spin_vir + e_];
+                    for (int m = 0; m < num_spin_occ; ++m)
+                        sum2_asym -= 0.5 * F_me[m * num_spin_vir + e_] * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, a_);
+                    numerator -= t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, j, b_, e_) * sum2_asym;
+                }
+                // sum over m (F_mi terms)
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    real_t sum2 = F_mi[m * num_spin_occ + j];
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                        sum2 += 0.5 * F_me[m * num_spin_vir + e_] * t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, e_);
+                    numerator -= t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, m, a_, b_) * sum2;
+                    real_t sum2_asym = F_mi[m * num_spin_occ + i];
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                        sum2_asym += 0.5 * F_me[m * num_spin_vir + e_] * t1_host(t_ia_old, num_spin_occ, num_spin_vir, i, e_);
+                    numerator += t2_host(t_ijab_old, num_spin_occ, num_spin_vir, j, m, a_, b_) * sum2_asym;
+                }
+                // sum over m,n (W_mnij)
+                for (int m = 0; m < num_spin_occ; ++m)
+                    for (int n = 0; n < num_spin_occ; ++n)
+                        numerator += 0.5 * T_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, m, n, a_, b_)
+                                   * W_mnij[(m * num_spin_occ + n) * num_spin_occ * num_spin_occ + (i * num_spin_occ + j)];
+                // sum over e,f (W_abef)
+                for (int e_ = 0; e_ < num_spin_vir; ++e_)
+                    for (int f_ = 0; f_ < num_spin_vir; ++f_)
+                        numerator += 0.5 * T_ijab_host(t_ia_old, t_ijab_old, num_spin_occ, num_spin_vir, i, j, e_, f_)
+                                   * W_abef[(a_ * num_spin_vir + b_) * num_spin_vir * num_spin_vir + (e_ * num_spin_vir + f_)];
+                // sum over m,e (W_mbej terms with 4 permutations)
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                        int e = num_spin_occ + e_;
+                        real_t t_ie = t1_host(t_ia_old, num_spin_occ, num_spin_vir, i, e_);
+                        real_t t_je = t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, e_);
+                        real_t t_ma = t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, a_);
+                        real_t t_mb = t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, b_);
+                        // identity
+                        numerator += t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, m, a_, e_) * W_mbej[(m * num_spin_vir + b_) * num_spin_vir * num_spin_occ + (e_ * num_spin_occ + j)];
+                        numerator -= t_ie * t_ma * antisym_eri_host(d_eri_mo, num_basis, m, b, e, j);
+                        // swap a,b
+                        numerator -= t2_host(t_ijab_old, num_spin_occ, num_spin_vir, i, m, b_, e_) * W_mbej[(m * num_spin_vir + a_) * num_spin_vir * num_spin_occ + (e_ * num_spin_occ + j)];
+                        numerator += t_ie * t_mb * antisym_eri_host(d_eri_mo, num_basis, m, a, e, j);
+                        // swap i,j
+                        numerator -= t2_host(t_ijab_old, num_spin_occ, num_spin_vir, j, m, a_, e_) * W_mbej[(m * num_spin_vir + b_) * num_spin_vir * num_spin_occ + (e_ * num_spin_occ + i)];
+                        numerator += t_je * t_ma * antisym_eri_host(d_eri_mo, num_basis, m, b, e, i);
+                        // swap a,b and i,j
+                        numerator += t2_host(t_ijab_old, num_spin_occ, num_spin_vir, j, m, b_, e_) * W_mbej[(m * num_spin_vir + a_) * num_spin_vir * num_spin_occ + (e_ * num_spin_occ + i)];
+                        numerator -= t_je * t_mb * antisym_eri_host(d_eri_mo, num_basis, m, a, e, i);
+                    }
+                }
+                // sum over e (direct ERI terms)
+                for (int e_ = 0; e_ < num_spin_vir; ++e_) {
+                    int e = num_spin_occ + e_;
+                    numerator += antisym_eri_host(d_eri_mo, num_basis, a, b, e, j) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, i, e_);
+                    numerator -= antisym_eri_host(d_eri_mo, num_basis, a, b, e, i) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, j, e_);
+                }
+                // sum over m (direct ERI terms)
+                for (int m = 0; m < num_spin_occ; ++m) {
+                    numerator -= antisym_eri_host(d_eri_mo, num_basis, m, b, i, j) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, a_);
+                    numerator += antisym_eri_host(d_eri_mo, num_basis, m, a, i, j) * t1_host(t_ia_old, num_spin_occ, num_spin_vir, m, b_);
+                }
+
+                real_t denom = d_eps[i / 2] + d_eps[j / 2] - d_eps[a / 2] - d_eps[b / 2];
+                real_t t_ijab_val = (fabs(denom) > 1e-14) ? numerator / denom : 0.0;
+                t_ijab_new[(i * num_spin_occ + j) * num_spin_vir * num_spin_vir + (a_ * num_spin_vir + b_)] = t_ijab_val;
+                t_ijab_new[(j * num_spin_occ + i) * num_spin_vir * num_spin_vir + (a_ * num_spin_vir + b_)] = -t_ijab_val;
+                t_ijab_new[(i * num_spin_occ + j) * num_spin_vir * num_spin_vir + (b_ * num_spin_vir + a_)] = -t_ijab_val;
+                t_ijab_new[(j * num_spin_occ + i) * num_spin_vir * num_spin_vir + (b_ * num_spin_vir + a_)] = t_ijab_val;
+            }
+        } else {
+            const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+            const int num_threads = 256;
+            const int num_blocks = (total + num_threads - 1) / num_threads;
+            q_ct1.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    compute_t_ijab_kernel(item_ct1, d_eri_mo, d_eps, t_ia_old, t_ijab_old,
+                                          F_ae, F_mi, F_me, W_mnij, W_abef, W_mbej,
+                                          num_basis, num_spin_occ, num_spin_vir,
+                                          t_ijab_new);
+                });
+            q_ct1.wait_and_throw(); // It is for PROFILE_ELAPSED_TIME
+        }
         computed_intermediates++;
     }
 }
@@ -4478,41 +5893,49 @@ real_t compute_t_amplitude_diff(const real_t* __restrict__ t_ia_new, const real_
                                     const int num_spin_occ,
                                     const int num_spin_vir)
 {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
-    real_t h_max_norm = 0.0;
-    real_t* d_max_norm = nullptr;
-    d_max_norm = tracked_syclMalloc<real_t>(1, q_ct1);
-    if(!d_max_norm){
-        THROW_EXCEPTION("tracked_syclMalloc failed for d_max_norm.");
+    if (!gpu::gpu_available()) {
+        real_t max_norm = 0.0;
+        const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
+        const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        for (size_t gid = 0; gid < total_ia; ++gid) {
+            real_t diff = fabs(t_ia_new[gid] - t_ia_old[gid]);
+            if (diff > max_norm) max_norm = diff;
+        }
+        for (size_t gid = 0; gid < total_ijab; ++gid) {
+            real_t diff = fabs(t_ijab_new[gid] - t_ijab_old[gid]);
+            if (diff > max_norm) max_norm = diff;
+        }
+        return max_norm;
+    } else {
+        sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+        real_t h_max_norm = 0.0;
+        real_t* d_max_norm = tracked_syclMalloc<real_t>(1, q_ct1);
+        if(!d_max_norm){
+            THROW_EXCEPTION("tracked_cudaMalloc failed for d_max_norm.");
+        }
+        q_ct1.memset(d_max_norm, 0.0, sizeof(real_t));
+        const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
+        const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        const size_t total = (total_ia > total_ijab) ? total_ia : total_ijab;
+        const int num_threads = 256;
+        const int num_blocks = (total + num_threads - 1) / num_threads;
+        q_ct1.submit([&](sycl::handler &cgh) {
+            sycl::local_accessor<real_t, 1> local_max_acc(sycl::range<1>(1), cgh);
+
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads), sycl::range<1>(num_threads)),
+                [=](sycl::nd_item<1> item) {
+                    compute_t_amplitude_max_norm_kernel(item,
+                        t_ia_new, t_ijab_new, t_ia_old, t_ijab_old, num_spin_occ,
+                        num_spin_vir, d_max_norm, local_max_acc);
+                });
+        });
+        q_ct1.wait_and_throw();
+        q_ct1.memcpy(&h_max_norm, d_max_norm, sizeof(real_t)).wait();
+        tracked_syclFree(d_max_norm);
+ 
+        return h_max_norm;
     }
-    q_ct1.memset(d_max_norm, 0.0, sizeof(real_t)).wait();
-
-    const size_t total_ia   = static_cast<size_t>(num_spin_occ) * num_spin_vir;
-    const size_t total_ijab = static_cast<size_t>(num_spin_occ) * num_spin_occ * num_spin_vir * num_spin_vir;
-    const size_t total = (total_ia > total_ijab) ? total_ia : total_ijab;
-
-    const int num_threads = 256;
-    const int num_blocks = (total + num_threads - 1) / num_threads;
-    q_ct1.submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<real_t, 1> local_max_acc(sycl::range<1>(1), cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads), sycl::range<1>(num_threads)),
-            [=](sycl::nd_item<1> item) {
-                compute_t_amplitude_max_norm_kernel(item,
-                    t_ia_new, t_ijab_new, t_ia_old, t_ijab_old, num_spin_occ,
-                    num_spin_vir, d_max_norm, local_max_acc);
-            });
-    });
-    q_ct1.wait_and_throw();
-
-    q_ct1.memcpy(&h_max_norm, d_max_norm, sizeof(real_t)).wait();
-    tracked_syclFree(d_max_norm);
-
-    return h_max_norm;
-
 }
 
 
@@ -4596,39 +6019,52 @@ real_t compute_t_amplitude_rms(const real_t* __restrict__ t_ia_new, const real_t
                                     const int num_spin_occ,
                                     const int num_spin_vir)
 {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
-    real_t h_rms = 0.0;
-    real_t* d_rms = nullptr;
-    d_rms = tracked_syclMalloc<real_t>(1, q_ct1);
-    if(!d_rms){
-        THROW_EXCEPTION("tracked_syclMalloc failed for d_rms.");
+    if (!gpu::gpu_available()) {
+        real_t rms_sum = 0.0;
+        const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
+        const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        for (size_t gid = 0; gid < total_ia; ++gid) {
+            real_t diff = t_ia_new[gid] - t_ia_old[gid];
+            rms_sum += diff * diff;
+        }
+        for (size_t gid = 0; gid < total_ijab; ++gid) {
+            real_t diff = t_ijab_new[gid] - t_ijab_old[gid];
+            rms_sum += diff * diff;
+        }
+        return sqrt(rms_sum);
+    } else {
+        sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+        real_t h_rms = 0.0;
+        real_t* d_rms = nullptr;
+        d_rms = tracked_syclMalloc<real_t>(1, q_ct1);
+        if(!d_rms){
+            THROW_EXCEPTION("tracked_syclMalloc failed for d_rms.");
+        }
+        q_ct1.memset(d_rms, 0.0, sizeof(real_t)).wait();
+
+        const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
+        const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        const size_t total = (total_ia > total_ijab) ? total_ia : total_ijab;
+        const int num_threads = 256;
+        const int num_blocks = (total + num_threads - 1) / num_threads;
+        q_ct1.submit([&](sycl::handler &cgh) {
+//            sycl::local_accessor<real_t, 0> local_rms_acc_ct1(cgh);
+
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads), sycl::range<1>(num_threads)),
+                [=](sycl::nd_item<1> item) {
+                    compute_t_amplitude_rms_kernel( item,
+                        t_ia_new, t_ijab_new, t_ia_old, t_ijab_old, num_spin_occ,
+                        num_spin_vir, d_rms);
+                });
+        });
+        q_ct1.wait_and_throw();
+
+        q_ct1.memcpy(&h_rms, d_rms, sizeof(real_t)).wait();
+        tracked_syclFree(d_rms);
+
+        return sqrt(h_rms);
     }
-    q_ct1.memset(d_rms, 0.0, sizeof(real_t)).wait();
-
-    const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
-    const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
-    const size_t total = (total_ia > total_ijab) ? total_ia : total_ijab;
-    const int num_threads = 256;
-    const int num_blocks = (total + num_threads - 1) / num_threads;
-    q_ct1.submit([&](sycl::handler &cgh) {
-//        sycl::local_accessor<real_t, 0> local_rms_acc_ct1(cgh);
-
-        cgh.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(num_blocks * num_threads), sycl::range<1>(num_threads)),
-            [=](sycl::nd_item<1> item) {
-                compute_t_amplitude_rms_kernel( item,
-                    t_ia_new, t_ijab_new, t_ia_old, t_ijab_old, num_spin_occ,
-                    num_spin_vir, d_rms);
-            });
-    });
-    q_ct1.wait_and_throw();
-
-    q_ct1.memcpy(&h_rms, d_rms, sizeof(real_t)).wait();
-    tracked_syclFree(d_rms);
-
-    return sqrt(h_rms);
 }
 
 
@@ -4656,33 +6092,45 @@ void update_t_amplitude_damping(const real_t* t_ia_new, const real_t* t_ijab_new
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
-    // t_ia_old = (1 - damping_factor) * t_ia_old + damping_factor * t_ia_new
     const size_t total_ia = (size_t)num_spin_occ * num_spin_vir;
-    const int num_threads = 256;
-    const int num_blocks_ia = (total_ia + num_threads - 1) / num_threads;
-    q_ct1.parallel_for(sycl::nd_range<1>(num_blocks_ia * num_threads, num_threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                           update_t_amplitude_damping_kernel(item_ct1,
-                               t_ia_new, t_ia_old, num_spin_occ, num_spin_vir,
-                               damping_factor);
-                       });
-    q_ct1.wait_and_throw();
-
-    // t_ijab_old = (1 - damping_factor) * t_ijab_old + damping_factor * t_ijab_new
     const size_t total_ijab = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
-    const int num_blocks_ijab = (total_ijab + num_threads - 1) / num_threads;
-    q_ct1.submit([&](sycl::handler &cgh) {
-        auto num_spin_occ_num_spin_occ_ct2 = num_spin_occ * num_spin_occ;
-        auto num_spin_vir_num_spin_vir_ct3 = num_spin_vir * num_spin_vir;
 
-        cgh.parallel_for(sycl::nd_range<1>(num_blocks_ijab * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                update_t_amplitude_damping_kernel(item_ct1,
-                    t_ijab_new, t_ijab_old, num_spin_occ_num_spin_occ_ct2,
-                    num_spin_vir_num_spin_vir_ct3, damping_factor);
-            });
-    });
-    q_ct1.wait_and_throw();
+    if (!gpu::gpu_available()) {
+        // t_ia_old = (1 - damping_factor) * t_ia_old + damping_factor * t_ia_new
+        #pragma omp parallel for
+        for (size_t gid = 0; gid < total_ia; ++gid)
+            t_ia_old[gid] = (1.0 - damping_factor) * t_ia_old[gid] + damping_factor * t_ia_new[gid];
+        // t_ijab_old = (1 - damping_factor) * t_ijab_old + damping_factor * t_ijab_new
+        #pragma omp parallel for
+        for (size_t gid = 0; gid < total_ijab; ++gid)
+            t_ijab_old[gid] = (1.0 - damping_factor) * t_ijab_old[gid] + damping_factor * t_ijab_new[gid];
+    } else {
+        // t_ia_old = (1 - damping_factor) * t_ia_old + damping_factor * t_ia_new
+        const int num_threads = 256;
+        const int num_blocks_ia = (total_ia + num_threads - 1) / num_threads;
+        q_ct1.parallel_for(sycl::nd_range<1>(num_blocks_ia * num_threads, num_threads),
+                           [=](sycl::nd_item<1> item_ct1) {
+                               update_t_amplitude_damping_kernel(item_ct1,
+                                   t_ia_new, t_ia_old, num_spin_occ, num_spin_vir,
+                                   damping_factor);
+                           });
+        q_ct1.wait_and_throw();
+
+        // t_ijab_old = (1 - damping_factor) * t_ijab_old + damping_factor * t_ijab_new
+        const int num_blocks_ijab = (total_ijab + num_threads - 1) / num_threads;
+        q_ct1.submit([&](sycl::handler &cgh) {
+            auto num_spin_occ_num_spin_occ_ct2 = num_spin_occ * num_spin_occ;
+            auto num_spin_vir_num_spin_vir_ct3 = num_spin_vir * num_spin_vir;
+
+            cgh.parallel_for(sycl::nd_range<1>(num_blocks_ijab * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    update_t_amplitude_damping_kernel(item_ct1,
+                        t_ijab_new, t_ijab_old, num_spin_occ_num_spin_occ_ct2,
+                        num_spin_vir_num_spin_vir_ct3, damping_factor);
+                });
+        });
+        q_ct1.wait_and_throw();
+    }
 }
 
 void compute_ccsd_energy_kernel(
@@ -4693,9 +6141,11 @@ void compute_ccsd_energy_kernel(
                                             const int num_spin_vir,
                                             const real_t* __restrict__ t_ia,
                                             const real_t* __restrict__ t_ijab,
-                                            real_t* d_ccsd_energy
-                                            )
+                                            real_t* d_ccsd_energy,
+                                            int occ_offset = 0,
+                                            int vir_start = -1)
 {
+    if (vir_start < 0) vir_start = occ_offset + num_spin_occ;
     const size_t gid = item.get_global_linear_id();
     size_t lid = item.get_local_linear_id();
     const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
@@ -4712,8 +6162,11 @@ void compute_ccsd_energy_kernel(
         int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
         int i  = (int)(t % num_spin_occ);
 
-        int a = num_spin_occ + a_;
-        int b = num_spin_occ + b_;
+        // Offset i,j by frozen core, and a,b by full occupied count
+        i += occ_offset;
+        j += occ_offset;
+        int a = vir_start + a_;
+        int b = vir_start + b_;
 
         // <ij||ab> = (ia|jb) - (ib|ja)
         real_t ijab = antisym_eri(d_eri_mo, num_basis, i, j, a, b);
@@ -4797,41 +6250,67 @@ real_t compute_ccsd_energy(const real_t* __restrict__ d_eri_mo,
                             const int num_spin_occ,
                             const int num_spin_vir,
                             const real_t* __restrict__ t_ia,
-                            const real_t* __restrict__ t_ijab)
+                            const real_t* __restrict__ t_ijab,
+                            int occ_offset = 0,
+                            int vir_start = -1)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
-    real_t h_ccsd_energy = 0.0;
-    real_t* d_ccsd_energy = nullptr;
-    d_ccsd_energy = tracked_syclMalloc<real_t>(1, q_ct1);
-    q_ct1.memset(d_ccsd_energy, 0, sizeof(real_t)).wait();
-    if(!d_ccsd_energy){
-        THROW_EXCEPTION("tracked_syclMalloc failed for d_ccsd_energy.");
+    using namespace cpu_helpers;
+    if (vir_start < 0) vir_start = occ_offset + num_spin_occ;
+
+    if (!gpu::gpu_available()) {
+        real_t energy = 0.0;
+        const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        for (size_t gid = 0; gid < total; ++gid) {
+            size_t t = gid;
+            int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int a_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
+            int i  = (int)(t % num_spin_occ);
+            int ii = occ_offset + i, jj = occ_offset + j;
+            int a = vir_start + a_;
+            int b = vir_start + b_;
+            real_t ijab = antisym_eri_host(d_eri_mo, num_basis, ii, jj, a, b);
+            real_t t_ijab_val = t2_host(t_ijab, num_spin_occ, num_spin_vir, i, j, a_, b_);
+            real_t t_ia_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, a_);
+            real_t t_jb_val = t1_host(t_ia, num_spin_occ, num_spin_vir, j, b_);
+            energy += 0.5 * ijab * t_ia_val * t_jb_val;
+            energy += 0.25 * ijab * t_ijab_val;
+        }
+        return energy;
+    } else {
+        sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+        real_t h_ccsd_energy = 0.0;
+        real_t* d_ccsd_energy = nullptr;
+        d_ccsd_energy = tracked_syclMalloc<real_t>(1, q_ct1);
+        if(!d_ccsd_energy){
+            THROW_EXCEPTION("tracked_syclMalloc failed for d_ccsd_energy.");
+        }
+        q_ct1.memset(d_ccsd_energy, 0, sizeof(real_t)).wait();
+ 
+        const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
+        const int num_threads = 256;
+        const int num_blocks = (total + num_threads - 1) / num_threads;
+        {
+            gpu::require_fp64(q_ct1);
+
+            q_ct1.submit([&](sycl::handler &cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(num_blocks*num_threads, num_threads),
+                    [=](sycl::nd_item<1> item){
+                        compute_ccsd_energy_kernel(item,
+                            d_eri_mo, num_basis, num_spin_occ, num_spin_vir, t_ia,
+                            t_ijab, d_ccsd_energy, occ_offset, vir_start);
+                    });
+            });
+        }
+        q_ct1.wait_and_throw();
+
+        q_ct1.memcpy(&h_ccsd_energy, d_ccsd_energy, sizeof(real_t)).wait();
+        tracked_syclFree(d_ccsd_energy);
+        return h_ccsd_energy;
     }
-
-    const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
-    const int num_threads = 256;
-    const int num_blocks = (total + num_threads - 1) / num_threads;
-    {
-        gpu::require_fp64(q_ct1);
-
-        q_ct1.submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<1>(num_blocks*num_threads, num_threads),
-                [=](sycl::nd_item<1> item){
-                    compute_ccsd_energy_kernel(item,
-                        d_eri_mo, num_basis, num_spin_occ, num_spin_vir, t_ia,
-                        t_ijab, d_ccsd_energy);
-                });
-        });
-    }
-    q_ct1.wait_and_throw();
-
-    q_ct1.memcpy(&h_ccsd_energy, d_ccsd_energy, sizeof(real_t)).wait();
-    tracked_syclFree(d_ccsd_energy);
-
-    return h_ccsd_energy;
 }
 
 
@@ -4990,22 +6469,48 @@ void intialize_ccsd_amplitudes(const real_t* __restrict__ d_eri_mo,
                                 const int num_spin_vir,
                                 real_t* __restrict__ t_ijab)
 {
+    using namespace cpu_helpers;
     const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir;
-    const int num_threads = 256;
-    const int num_blocks = (total + num_threads - 1) / num_threads;
-    sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
-    gpu::require_fp64(workq);
-    {
 
-        workq.parallel_for(
-            sycl::nd_range<1>(num_blocks * num_threads, num_threads),
-            [=](sycl::nd_item<1> item_ct1) {
-                initialize_ccsd_amplitudes_kernel(item_ct1, d_eri_mo, d_eps, num_basis,
-                                                  num_spin_occ, num_spin_vir,
-                                                  t_ijab);
-            });
+    if (!gpu::gpu_available()) {
+        std::memset(t_ijab, 0, total * sizeof(real_t));
+        #pragma omp parallel for schedule(dynamic)
+        for (size_t gid = 0; gid < total; ++gid) {
+            size_t t = gid;
+            int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int a_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
+            int i  = (int)(t % num_spin_occ);
+            int a = num_spin_occ + a_;
+            int b = num_spin_occ + b_;
+            if (i > j || a_ > b_) continue;
+            if (((i % 2) + (j % 2)) != ((a_ % 2) + (b_ % 2))) { t_ijab[gid] = 0.0; continue; }
+            real_t ijab = antisym_eri_host(d_eri_mo, num_basis, i, j, a, b);
+            double denom = d_eps[i / 2] + d_eps[j / 2] - d_eps[a / 2] - d_eps[b / 2];
+            if (fabs(denom) > 1e-14) {
+                double t_ijab_val = ijab / denom;
+                t_ijab[(i * num_spin_occ + j) * num_spin_vir * num_spin_vir + (a_ * num_spin_vir + b_)] = t_ijab_val;
+                t_ijab[(j * num_spin_occ + i) * num_spin_vir * num_spin_vir + (a_ * num_spin_vir + b_)] = -t_ijab_val;
+                t_ijab[(i * num_spin_occ + j) * num_spin_vir * num_spin_vir + (b_ * num_spin_vir + a_)] = -t_ijab_val;
+                t_ijab[(j * num_spin_occ + i) * num_spin_vir * num_spin_vir + (b_ * num_spin_vir + a_)] = t_ijab_val;
+            }
+        }
+    } else {
+        const int num_threads = 256;
+        const int num_blocks = (total + num_threads - 1) / num_threads;
+        sycl::queue& workq = gpu::GPUHandle::syclqueue(); 
+        gpu::require_fp64(workq);
+        {
+            workq.parallel_for(
+                sycl::nd_range<1>(num_blocks * num_threads, num_threads),
+                [=](sycl::nd_item<1> item_ct1) {
+                    initialize_ccsd_amplitudes_kernel(item_ct1, d_eri_mo, d_eps, num_basis,
+                                                      num_spin_occ, num_spin_vir,
+                                                      t_ijab);
+                });
+        }
+        workq.wait_and_throw();
     }
-    workq.wait_and_throw();
 }
 
 
@@ -5668,108 +7173,192 @@ real_t compute_ccsd_t_energy(const real_t* __restrict__ d_eri_mo,
                                 const real_t* __restrict__ t_ia,
                                 const real_t* __restrict__ t_ijab)
 {
-//  dpct::device_ext &dev_ct1 = dpct::get_current_device();
-//  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+    using namespace cpu_helpers;
 
-    // Compute CCSD(T) energy
-    real_t h_E_CCSD_T = 0.0;
-    real_t* d_E_CCSD_T = nullptr;
-    d_E_CCSD_T = tracked_syclMalloc<real_t>(1, q_ct1);
-    if(!d_E_CCSD_T){
-        THROW_EXCEPTION("tracked_syclMalloc failed for d_E_CCSD_T.");
-    }
-    q_ct1.memset(d_E_CCSD_T, 0.0, sizeof(real_t)).wait();
+    if (!gpu::gpu_available()) {
+        // CPU fallback for CCSD(T) perturbative triples
+        // Permutation tables (host-side equivalent of __device__ __constant__)
+        static const int h_perms3[3][3] = { {0,1,2}, {1,0,2}, {2,1,0} };
+        static const int h_parity3[3] = { +1, -1, -1 };
 
-    const int num_threads = 256;
-    const size_t max_blocks = (1ULL << 31) - 1;
+        std::cout << "Computing CCSD(T) energy on CPU ..." << std::endl;
+        const size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ
+                           * num_spin_vir * num_spin_vir * num_spin_vir;
+        real_t energy = 0.0;
+        #pragma omp parallel for schedule(dynamic) reduction(+:energy)
+        for (size_t gid = 0; gid < total; ++gid) {
+            size_t t = gid;
+            int c_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int b_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int a_ = (int)(t % num_spin_vir); t /= num_spin_vir;
+            int k  = (int)(t % num_spin_occ); t /= num_spin_occ;
+            int j  = (int)(t % num_spin_occ); t /= num_spin_occ;
+            int i  = (int)(t % num_spin_occ);
+            int a = num_spin_occ + a_;
+            int b = num_spin_occ + b_;
+            int c = num_spin_occ + c_;
 
-    size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir * num_spin_vir;
-    size_t num_blocks = (total + num_threads - 1) / num_threads;
-    int num_fixed_vir = 0;
+            double denom = d_eps[i/2] + d_eps[j/2] + d_eps[k/2] - d_eps[a/2] - d_eps[b/2] - d_eps[c/2];
+            if (fabs(denom) < 1e-14) denom = 1e-14;
 
-    for(num_fixed_vir=0; num_fixed_vir<=3; ++num_fixed_vir){
-        if(num_blocks <= max_blocks){
-            break;
+            double T_ijk_abc = 0.0;
+            { // first part: P(k|ij) P(a|bc)
+                int occ[3] = {k, i, j};
+                int vir_loc[3] = {a_, b_, c_};
+                int vir_full[3] = {a, b, c};
+                for (int p1 = 0; p1 < 3; ++p1) {
+                    int kk = occ[h_perms3[p1][0]];
+                    int ii = occ[h_perms3[p1][1]];
+                    int jj = occ[h_perms3[p1][2]];
+                    double sign1 = h_parity3[p1];
+                    for (int p2 = 0; p2 < 3; ++p2) {
+                        int aa_ = vir_loc[h_perms3[p2][0]];
+                        int bb = vir_full[h_perms3[p2][1]];
+                        int cc = vir_full[h_perms3[p2][2]];
+                        double sign = sign1 * h_parity3[p2];
+                        for (int d_ = 0; d_ < num_spin_vir; ++d_) {
+                            int d = num_spin_occ + d_;
+                            T_ijk_abc += sign * antisym_eri_host(d_eri_mo, num_basis, bb, cc, d, kk)
+                                             * t2_host(t_ijab, num_spin_occ, num_spin_vir, ii, jj, aa_, d_);
+                        }
+                    }
+                }
+            }
+            { // second part: P(i|jk) P(c|ab)
+                int occ[3] = {i, j, k};
+                int vir_loc[3] = {c_, a_, b_};
+                int vir_full[3] = {c, a, b};
+                for (int p1 = 0; p1 < 3; ++p1) {
+                    int ii = occ[h_perms3[p1][0]];
+                    int jj = occ[h_perms3[p1][1]];
+                    int kk = occ[h_perms3[p1][2]];
+                    double sign1 = h_parity3[p1];
+                    for (int p2 = 0; p2 < 3; ++p2) {
+                        int aa_ = vir_loc[h_perms3[p2][1]];
+                        int bb_ = vir_loc[h_perms3[p2][2]];
+                        int cc = vir_full[h_perms3[p2][0]];
+                        double sign = sign1 * h_parity3[p2];
+                        for (int l = 0; l < num_spin_occ; ++l) {
+                            T_ijk_abc -= sign * antisym_eri_host(d_eri_mo, num_basis, l, cc, jj, kk)
+                                              * t2_host(t_ijab, num_spin_occ, num_spin_vir, ii, l, aa_, bb_);
+                        }
+                    }
+                }
+            }
+            T_ijk_abc /= denom;
+            double contrib = 0.0;
+            // E(4) contribution
+            contrib += (1.0 / 36.0) * T_ijk_abc * T_ijk_abc * denom;
+            // E(5) contribution
+            real_t t_ia_val = t1_host(t_ia, num_spin_occ, num_spin_vir, i, a_);
+            real_t jkbc = antisym_eri_host(d_eri_mo, num_basis, j, k, b, c);
+            contrib += (1.0 / 4.0) * T_ijk_abc * t_ia_val * jkbc;
+            energy += contrib;
         }
-        total /= num_spin_vir;
-        num_blocks = (total + num_threads - 1) / num_threads;
-    }
-    if(num_fixed_vir == 0){
-        std::cout << "Computing CCSD(T) energy with full parallelization over (i,j,k,a,b,c) ..." << std::endl;
-//        compute_ccsd_t_energy_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, d_E_CCSD_T);
-    {
-        gpu::require_fp64(q_ct1);
+        return energy;
+    } else {
+        sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+        // GPU path
+        real_t h_E_CCSD_T = 0.0;
+        real_t* d_E_CCSD_T = nullptr;
+        d_E_CCSD_T = tracked_syclMalloc<real_t>(1, q_ct1);
+        if(!d_E_CCSD_T){
+            THROW_EXCEPTION("tracked_syclMalloc failed for d_E_CCSD_T.");
+        }
+        q_ct1.memset(d_E_CCSD_T, 0.0, sizeof(real_t)).wait();
 
-        q_ct1.submit([&](sycl::handler &cgh) {
-            cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
-                         [=](sycl::nd_item<1> item){
-                    compute_ccsd_t_energy_kernel( item,
-                        d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
-                        t_ia, t_ijab, d_E_CCSD_T, perms3,
-                        parity3
-                        );
+        const int num_threads = 256;
+        const size_t max_blocks = (1ULL << 31) - 1;
+
+        size_t total = (size_t)num_spin_occ * num_spin_occ * num_spin_occ * num_spin_vir * num_spin_vir * num_spin_vir;
+        size_t num_blocks = (total + num_threads - 1) / num_threads;
+        int num_fixed_vir = 0;
+
+        for(num_fixed_vir=0; num_fixed_vir<=3; ++num_fixed_vir){
+            if(num_blocks <= max_blocks){
+                break;
+            }
+            total /= num_spin_vir;
+            num_blocks = (total + num_threads - 1) / num_threads;
+        }
+        if(num_fixed_vir == 0){
+            std::cout << "Computing CCSD(T) energy with full parallelization over (i,j,k,a,b,c) ..." << std::endl;
+
+//            compute_ccsd_t_energy_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, d_E_CCSD_T);
+        {
+            gpu::require_fp64(q_ct1);
+
+            q_ct1.submit([&](sycl::handler &cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
+                             [=](sycl::nd_item<1> item){
+                       compute_ccsd_t_energy_kernel( item,
+                            d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
+                            t_ia, t_ijab, d_E_CCSD_T, perms3,
+                            parity3
+                            );
+                    });
+            });
+        }
+        }else if(num_fixed_vir == 1){
+            std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k,a,b) x c times ..." << std::endl;
+            for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
+//                compute_ccsd_t_energy_vir1_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, d_E_CCSD_T);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
+                                 [=](sycl::nd_item<1> item){
+                            compute_ccsd_t_energy_vir1_kernel( item,
+                                d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
+                                t_ia, t_ijab, vir1, d_E_CCSD_T, perms3,
+                                parity3
+                                );
+                        });
                 });
-        });
-    }
-    }else if(num_fixed_vir == 1){
-        std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k,a,b) x c times      ..." << std::endl;
-        for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
-//            compute_ccsd_t_energy_vir1_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis,      num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, d_E_CCSD_T);
-            q_ct1.submit([&](sycl::handler &cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
-                             [=](sycl::nd_item<1> item){
-                        compute_ccsd_t_energy_vir1_kernel( item,
-                            d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
-                            t_ia, t_ijab, vir1, d_E_CCSD_T, perms3,
-                            parity3
-                            );
-                    });
-            });
-        }
-    }else if(num_fixed_vir == 2){
-        std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k,a) x (b,c) times ..." << std::endl;
-        for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
-            for(int vir2 = 0; vir2 < num_spin_vir; ++vir2){
-//                compute_ccsd_t_energy_vir2_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, vir2, d_E_CCSD_T);
-            q_ct1.submit([&](sycl::handler &cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
-                             [=](sycl::nd_item<1> item){
-                        compute_ccsd_t_energy_vir2_kernel( item,
-                            d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
-                            t_ia, t_ijab, vir1, vir2, d_E_CCSD_T, perms3,
-                            parity3
-                            );
-                    });
-            });
             }
-        }
-    }else if(num_fixed_vir == 3){
-        std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k) x (a,b,c) times ..." << std::endl;
-        for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
-            for(int vir2 = 0; vir2 < num_spin_vir; ++vir2){
-                for(int vir3 = 0; vir3 < num_spin_vir; ++vir3){
-//                    compute_ccsd_t_energy_vir3_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, vir2, vir3, d_E_CCSD_T);
-            q_ct1.submit([&](sycl::handler &cgh) {
-                cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
-                             [=](sycl::nd_item<1> item){
-                        compute_ccsd_t_energy_vir3_kernel( item,
-                            d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
-                            t_ia, t_ijab, vir1, vir2, vir3, d_E_CCSD_T, perms3,
-                            parity3
-                            );
-                    });
-            });
-                  }
+        }else if(num_fixed_vir == 2){
+            std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k,a) x (b,c) times ..." << std::endl;
+            for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
+                for(int vir2 = 0; vir2 < num_spin_vir; ++vir2){
+//                    compute_ccsd_t_energy_vir2_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, vir2, d_E_CCSD_T);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
+                                 [=](sycl::nd_item<1> item){
+                            compute_ccsd_t_energy_vir2_kernel( item,
+                                d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
+                                t_ia, t_ijab, vir1, vir2, d_E_CCSD_T, perms3,
+                                parity3
+                                );
+                        });
+                });
+                }
             }
+        }else if(num_fixed_vir == 3){
+            std::cout << "Computing CCSD(T) energy with partial parallelization over (i,j,k) x (a,b,c) times ..." << std::endl;
+            for(int vir1 = 0; vir1 < num_spin_vir; ++vir1){
+                for(int vir2 = 0; vir2 < num_spin_vir; ++vir2){
+                    for(int vir3 = 0; vir3 < num_spin_vir; ++vir3){
+//                        compute_ccsd_t_energy_vir3_kernel<<<num_blocks, num_threads>>>(d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir, t_ia, t_ijab, vir1, vir2, vir3, d_E_CCSD_T);
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    cgh.parallel_for(sycl::nd_range<1>(num_blocks*num_threads, num_threads),
+                                 [=](sycl::nd_item<1> item){
+                            compute_ccsd_t_energy_vir3_kernel( item,
+                                d_eri_mo, d_eps, num_basis, num_spin_occ, num_spin_vir,
+                                t_ia, t_ijab, vir1, vir2, vir3, d_E_CCSD_T, perms3,
+                                parity3
+                                );
+                        });
+                });
+                    }
+                 }
+             }
+        }else{
+            THROW_EXCEPTION("Error in compute_ccsd_t_energy: num_spin_vir is too large.");
         }
-    }else{
-        THROW_EXCEPTION("Error in compute_ccsd_t_energy: num_spin_vir it too large.");
-    }
-    q_ct1.memcpy(&h_E_CCSD_T, d_E_CCSD_T, sizeof(real_t)).wait();
-    tracked_syclFree(d_E_CCSD_T);
 
-    return h_E_CCSD_T;
+        q_ct1.memcpy(&h_E_CCSD_T, d_E_CCSD_T, sizeof(real_t)).wait();
+        tracked_syclFree(d_E_CCSD_T);
+
+        return h_E_CCSD_T;
+    }
 }
 
 
@@ -5802,18 +7391,20 @@ real_t ccsd_spatial_orbital_naive(const real_t* __restrict__ d_eri_ao,
                             const real_t* __restrict__ d_orbital_energies,
                             const int num_basis, const int num_occ,
                             const bool computing_ccsd_t, real_t* ccsd_t_energy,
-                            real_t* d_eri_mo_precomputed = nullptr)
+                            real_t* d_eri_mo_precomputed = nullptr,
+                            int num_frozen = 0)
 {
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     const int N = num_basis;
-    const int nocc = num_occ;
-    const int nvir = N - nocc;
+    const int nocc = num_occ - num_frozen;  // active occupied orbitals
+    const int nvir = N - num_occ;           // virtual orbitals (unchanged)
+    const int occ_start = num_frozen;       // MO-ERI index where active occ starts
+    const int O = occ_start;               // shorthand for frozen offset
+    const int V = num_occ;                 // virtual start in MO-ERI indices (= full occ count)
     const size_t NN = (size_t)N * N;
     const size_t NNN = NN * N;
     const size_t N4 = NN * NN;
 
-    std::cout << "CCSD spatial-orbital (naive, no GPU optimization): N=" << N
-              << " nocc=" << nocc << " nvir=" << nvir << std::endl;
 
     // AO->MO transform on GPU, download to host
     real_t* d_eri_mo;
@@ -6135,6 +7726,8 @@ real_t ccsd_spatial_orbital_naive(const real_t* __restrict__ d_eri_ao,
         std::cout << "CCSD iter " << std::setw(2) << iter
                   << ": E = " << std::fixed << std::setprecision(12) << Ecc
                   << ", dE = " << std::scientific << std::setprecision(4) << deltaE << std::endl;
+        { double vals[] = {Ecc, deltaE}; report_progress("ccsd", iter, 2, vals); }
+
         if (std::abs(deltaE) < CONV) {
             std::cout << "CCSD converged after " << iter << " iterations" << std::endl;
             break;
@@ -6230,18 +7823,20 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
                             const int num_basis, const int num_occ,
                             const bool computing_ccsd_t, real_t* ccsd_t_energy,
                             real_t** d_t1_out, real_t** d_t2_out,
-                            real_t* d_eri_mo_precomputed = nullptr)
+                            real_t* d_eri_mo_precomputed = nullptr,
+                            int num_frozen = 0)
 {
 //  dpct::device_ext &dev_ct1 = dpct::get_current_device();
 //  sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
     const int N = num_basis;
-    const int nocc = num_occ;
-    const int nvir = N - nocc;
+    const int nocc = num_occ - num_frozen;  // active occupied orbitals
+    const int nvir = N - num_occ;           // virtual orbitals (unchanged)
+    const int occ_start = num_frozen;       // MO-ERI index where active occ starts
+    const int O = occ_start;               // shorthand for frozen offset
+    const int V = num_occ;                 // virtual start in MO-ERI indices (= full occ count)
     const size_t N4 = (size_t)N * N * N * N;
 
-    std::cout << "CCSD spatial-orbital: N=" << N << " nocc=" << nocc
-              << " nvir=" << nvir << std::endl;
 
     // AO->MO transform on GPU (4-stage half-transform, O(N^5))
     real_t* d_eri_mo;
@@ -6264,29 +7859,34 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         free_eri_mo = true;
     }
 
+    std::cout << "CCSD spatial-orbital: N=" << N << " nocc=" << nocc
+              << " nvir=" << nvir;
+    if (num_frozen > 0) std::cout << " frozen=" << num_frozen;
+    std::cout << std::endl;
+
     std::vector<real_t> eps(N);
     q_ct1.memcpy(eps.data(), d_orbital_energies, N * sizeof(real_t)).wait();
 
-    // t2[i,j,a,b] index
+    // t2[i,j,a,b] index — i,j are active occupied (0..nocc-1), a,b are virtual (0..nvir-1)
     auto T2 = [&](int i, int j, int a, int b) -> size_t {
         return ((size_t)i * nocc + j) * nvir * nvir + (size_t)a * nvir + b;
     };
 
-    // Denominators
+    // Denominators — use eps[occ_start + i] for active occupied, eps[num_occ + a] for virtual
     const size_t t1Size = (size_t)nocc * nvir;
     const size_t t2Size = (size_t)nocc * nocc * nvir * nvir;
 
     std::vector<real_t> Dia(t1Size);
     for (int i = 0; i < nocc; i++)
         for (int a = 0; a < nvir; a++)
-            Dia[i*nvir+a] = eps[i] - eps[nocc+a];
+            Dia[i*nvir+a] = eps[occ_start + i] - eps[num_occ+a];
 
     std::vector<real_t> Dijab(t2Size);
     for (int i = 0; i < nocc; i++)
         for (int j = 0; j < nocc; j++)
             for (int a = 0; a < nvir; a++)
                 for (int b = 0; b < nvir; b++)
-                    Dijab[T2(i,j,a,b)] = eps[i] + eps[j] - eps[nocc+a] - eps[nocc+b];
+                    Dijab[T2(i,j,a,b)] = eps[occ_start+i] + eps[occ_start+j] - eps[num_occ+a] - eps[num_occ+b];
 
     DIIS diis(8, 2);
     size_t num_amps = t1Size + t2Size;
@@ -6323,55 +7923,71 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         PROFILE_ELAPSED_TIME(str);
 
     // --- GPU-extract CPU-needed sub-blocks → download ---
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, 0,nocc, nocc,nvir, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, O,nocc, V,nvir, V,nvir);
     q_ct1.memcpy(v_oovv.data(), d_extract_tmp, oo * vv * sizeof(double));
 
-    {
+    if (!gpu::gpu_available()) {
+        // CPU fallback: w_oovv[k,l,c,d] = 2*(kc|ld) - (kd|lc)
+        const size_t N3 = (size_t)N * N * N;
+        const size_t N2 = (size_t)N * N;
+        #pragma omp parallel for collapse(2)
+        for (int k = 0; k < nocc; k++)
+            for (int l = 0; l < nocc; l++)
+                for (int c = 0; c < nvir; c++)
+                    for (int d = 0; d < nvir; d++) {
+                        int ki = O + k, li = O + l;
+                        int oc = V + c, od = V + d;
+                        double v_cd = d_eri_mo[(size_t)ki * N3 + (size_t)oc * N2 + (size_t)li * N + od];
+                        double v_dc = d_eri_mo[(size_t)ki * N3 + (size_t)od * N2 + (size_t)li * N + oc];
+                        size_t gid = ((size_t)k * nocc + l) * vv + (size_t)c * nvir + d;
+                        d_extract_tmp[gid] = 2.0 * v_cd - v_dc;
+                    }
+    } else {
         int threads = 256;
         int blocks = (int)((oo*vv + threads - 1) / threads);
 
         q_ct1.parallel_for(
             sycl::nd_range<1>(blocks * threads, threads),
             [=](sycl::nd_item<1> item_ct1) {
-                extract_w_oovv_kernel(item_ct1, d_eri_mo, d_extract_tmp, N, nocc, nvir);
+                extract_w_oovv_kernel(item_ct1, d_eri_mo, d_extract_tmp, N, nocc, nvir, O, V);
             });
     }
     q_ct1.memcpy(w_oovv.data(), d_extract_tmp, oo * vv * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, nocc,nvir, nocc,nvir, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, V,nvir, V,nvir, V,nvir);
     q_ct1
         .memcpy(v_ovvv.data(), d_extract_tmp,
                 (size_t)nocc * vvv * sizeof(double))
         .wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, nocc,nvir, 0,nocc, 0,nocc, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, V,nvir, O,nocc, O,nocc, V,nvir);
     q_ct1
         .memcpy(v_voov.data(), d_extract_tmp,
                 (size_t)nvir * nocc * nocc * nvir * sizeof(double))
         .wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, 0,nocc, nocc,nvir, 0,nocc);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, O,nocc, V,nvir, O,nocc);
     q_ct1
         .memcpy(v_oovo.data(), d_extract_tmp,
                 (size_t)nocc * nocc * nvir * nocc * sizeof(double))
         .wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, 0,nocc, 0,nocc, 0,nocc);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, O,nocc, O,nocc, O,nocc);
     q_ct1.memcpy(v_oooo.data(), d_extract_tmp, oooo * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, nocc,nvir, 0,nocc, nocc,nvir, 0,nocc);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, V,nvir, O,nocc, V,nvir, O,nocc);
     q_ct1.memcpy(v_vovo.data(), d_extract_tmp, vo * vo * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, nocc,nvir, nocc,nvir, 0,nocc, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, V,nvir, V,nvir, O,nocc, V,nvir);
     q_ct1.memcpy(v_vvov.data(), d_extract_tmp, vv * ov * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, nocc,nvir, 0,nocc, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, V,nvir, O,nocc, V,nvir);
     q_ct1.memcpy(v_ovov.data(), d_extract_tmp, ov * ov * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, nocc,nvir, 0,nocc, 0,nocc, 0,nocc);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, V,nvir, O,nocc, O,nocc, O,nocc);
     q_ct1.memcpy(v_vooo.data(), d_extract_tmp, vo * oo * sizeof(double)).wait();
 
-    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, 0,nocc, 0,nocc, 0,nocc, nocc,nvir);
+    gpu_extract_subblock(d_eri_mo, d_extract_tmp, N, O,nocc, O,nocc, O,nocc, V,nvir);
     q_ct1.memcpy(v_ooov.data(), d_extract_tmp, oo * ov * sizeof(double)).wait();
 
     q_ct1.wait_and_throw();
@@ -6501,18 +8117,34 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
     }
 
     // GPU-direct extraction for GPU-resident sub-blocks (no CPU round-trip)
-    // v_vvvv: v(nocc+a, nocc+b, nocc+c, nocc+d) → d_v_vvvv (largest: nvir⁴)
-    gpu_extract_subblock(d_eri_mo, d_v_vvvv, N, nocc,nvir, nocc,nvir, nocc,nvir, nocc,nvir);
+    // v_vvvv: v(V+a, V+b, V+c, V+d) → d_v_vvvv (largest: nvir⁴)
+    gpu_extract_subblock(d_eri_mo, d_v_vvvv, N, V,nvir, V,nvir, V,nvir, V,nvir);
     // v_oovv and w_oovv → d_v_oovv, d_w_oovv
-    gpu_extract_subblock(d_eri_mo, d_v_oovv, N, 0,nocc, 0,nocc, nocc,nvir, nocc,nvir);
-    {
+    gpu_extract_subblock(d_eri_mo, d_v_oovv, N, O,nocc, O,nocc, V,nvir, V,nvir);
+    if (!gpu::gpu_available()) {
+        // CPU fallback: w_oovv[k,l,c,d] = 2*(kc|ld) - (kd|lc)
+        const size_t N3 = (size_t)N * N * N;
+        const size_t N2 = (size_t)N * N;
+        #pragma omp parallel for collapse(2)
+        for (int k = 0; k < nocc; k++)
+            for (int l = 0; l < nocc; l++)
+                for (int c = 0; c < nvir; c++)
+                    for (int d = 0; d < nvir; d++) {
+                        int ki = O + k, li = O + l;
+                        int oc = V + c, od = V + d;
+                        double v_cd = d_eri_mo[(size_t)ki * N3 + (size_t)oc * N2 + (size_t)li * N + od];
+                        double v_dc = d_eri_mo[(size_t)ki * N3 + (size_t)od * N2 + (size_t)li * N + oc];
+                        size_t gid = ((size_t)k * nocc + l) * vv + (size_t)c * nvir + d;
+                        d_w_oovv[gid] = 2.0 * v_cd - v_dc;
+                    }
+    } else {
         int threads = 256;
         int blocks_w = (int)((oo*vv + threads - 1) / threads);
         {
         q_ct1.parallel_for(
         sycl::nd_range<1>(blocks_w * threads, threads),
             [=](sycl::nd_item<1> item_ct1) {
-                extract_w_oovv_kernel(item_ct1, d_eri_mo, d_w_oovv, N, nocc, nvir);
+                extract_w_oovv_kernel(item_ct1, d_eri_mo, d_w_oovv, N, nocc, nvir, O, V);
             });
         }
     }
@@ -6572,7 +8204,17 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         // Upload t1 and t2v to GPU, build tau on GPU (avoids CPU tau computation + upload)
         q_ct1.memcpy(d_t1, t1.data(), t1Size * sizeof(double));
         q_ct1.memcpy(d_t2v, t2v.data(), t2Size * sizeof(double)).wait();
-        {
+        if (!gpu::gpu_available()) {
+            // CPU fallback: tau[ij,ab] = t2v[ij,ab] + t1[i,a]*t1[j,b]
+            #pragma omp parallel for
+            for (size_t gid = 0; gid < t2Size; gid++) {
+                int b = gid % nvir; size_t rem = gid / nvir;
+                int a = rem % nvir; rem /= nvir;
+                int j = rem % nocc;
+                int i = (int)(rem / nocc);
+                d_tau[gid] = d_t2v[gid] + d_t1[i * nvir + a] * d_t1[j * nvir + b];
+            }
+        } else {
             int threads = 256;
             int blocks_tau = (int)((t2Size + threads - 1) / threads);
             {
@@ -6587,7 +8229,19 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         // ---- F intermediates (GPU kernels) ----
         // F^k_c = sum_{ld} w_oovv[kl,cd] * t1(l,d) — GPU kernel, no transfer needed
         std::vector<real_t> Fkc(nocc * nvir);
-        {
+        if (!gpu::gpu_available()) {
+            // CPU fallback: Fkc[k,c] = sum_{l,d} w_oovv[(k*nocc+l)*vv + c*nvir+d] * t1[l*nvir+d]
+            #pragma omp parallel for collapse(2)
+            for (int k = 0; k < nocc; k++)
+                for (int c = 0; c < nvir; c++) {
+                    double val = 0.0;
+                    for (int l = 0; l < nocc; l++)
+                        for (int d = 0; d < nvir; d++)
+                            val += d_w_oovv[(k*nocc + l)*(int)vv + c*nvir + d] * d_t1[l*nvir + d];
+                    d_Fkc[k*nvir + c] = val;
+                }
+            q_ct1.memcpy(Fkc.data(), d_Fkc, ov * sizeof(double)).wait();
+        } else {
             sycl::range<2> block_fkc(16, 16);
             sycl::range<2> grid_fkc((nocc + 15) / 16, (nvir + 15) / 16);
             {
@@ -6610,7 +8264,21 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
 
         // F^a_c = -sum_{kld} w_oovv[(kl),(cd)] * tau[T2(k,l,a,d)] — GPU kernel
         std::vector<real_t> Fac(nvir * nvir);
-        {
+        if (!gpu::gpu_available()) {
+            // CPU fallback: Fac[a,c] = -sum_{kl,d} w_oovv[kl*vv + c*nvir+d] * tau[kl*vv + a*nvir+d]
+            const int oo_int = nocc * nocc;
+            const int vv_int = nvir * nvir;
+            #pragma omp parallel for collapse(2)
+            for (int a = 0; a < nvir; a++)
+                for (int c = 0; c < nvir; c++) {
+                    double val = 0.0;
+                    for (int kl = 0; kl < oo_int; kl++)
+                        for (int d = 0; d < nvir; d++)
+                            val -= d_w_oovv[kl*vv_int + c*nvir + d] * d_tau[kl*vv_int + a*nvir + d];
+                    d_Fac[a*nvir + c] = val;
+                }
+            q_ct1.memcpy(Fac.data(), d_Fac, vv * sizeof(double)).wait();
+        } else {
             sycl::range<2> block_fac(16, 16);
             sycl::range<2> grid_fac((nvir + 15) / 16, (nvir + 15) / 16);
             {
@@ -6679,7 +8347,21 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
                                 (int)vvv, nvir, nocc,
                                 false, false, false, 1.0);
         // GPU kernel: Wabcd = v_vvvv - ovvv_t1 permutations (no download/upload)
-        {
+        if (!gpu::gpu_available()) {
+            // CPU fallback: Wabcd[a,b,c,d] = v_vvvv[a,b,c,d]
+            //   - ovvv_t1[(a*vv + d*nvir+c), b] - ovvv_t1[(b*vv + c*nvir+d), a]
+            size_t vv2 = vv * vv;
+            #pragma omp parallel for
+            for (size_t gid = 0; gid < vv2; gid++) {
+                int d = gid % nvir; size_t rem = gid / nvir;
+                int c = rem % nvir; rem /= nvir;
+                int b = rem % nvir;
+                int a = (int)(rem / nvir);
+                d_Wabcd[gid] = d_v_vvvv[gid]
+                    - d_ovvv_t1[((size_t)a*vv + (size_t)d*nvir + c)*nvir + b]
+                    - d_ovvv_t1[((size_t)b*vv + (size_t)c*nvir + d)*nvir + a];
+            }
+        } else {
             size_t vv2 = vv * vv;
             int threads = 256;
             int blocks = (int)((vv2 + threads - 1) / threads);
@@ -7172,13 +8854,19 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         // Upload auxiliary arrays to GPU
         double *d_v_oovv_t=tracked_syclMalloc<double>(oo * vv, q_ct1);
         double *d_t1_t=tracked_syclMalloc<double>(ov, q_ct1);
-        double *d_eps_t=tracked_syclMalloc<double>(N, q_ct1);
+        // Build active-space eps: eps_active[0..nocc-1] = active occ, [nocc..nocc+nvir-1] = virtual
+        const int nactive = nocc + nvir;
+        std::vector<real_t> eps_active(nactive);
+        for (int i = 0; i < nocc; i++) eps_active[i] = eps[O + i];
+        for (int a = 0; a < nvir; a++) eps_active[nocc + a] = eps[V + a];
+
+        double *d_eps_t=tracked_syclMalloc<double>(nactive, q_ct1);
         int *d_abc=tracked_syclMalloc<int>(num_triples * 3, q_ct1);
         double *d_block_ET=tracked_syclMalloc<double>(num_triples, q_ct1);
 
         q_ct1.memcpy(d_v_oovv_t, v_oovv.data(), oo * vv * sizeof(double));
         q_ct1.memcpy(d_t1_t, t1.data(), ov * sizeof(double));
-        q_ct1.memcpy(d_eps_t, eps.data(), N * sizeof(double));
+        q_ct1.memcpy(d_eps_t, eps_active.data(), nactive * sizeof(double));
         q_ct1.memcpy(d_abc, abc_triples.data(), num_triples * 3 * sizeof(int));
 
         // Allocate global memory for wt/zt (6 * o3 per triple)
@@ -7186,31 +8874,130 @@ real_t ccsd_spatial_orbital(const real_t* __restrict__ d_eri_ao,
         double *d_g_wt = tracked_syclMalloc<double>( wt_zt_size, q_ct1);
         double *d_g_zt = tracked_syclMalloc<double>( wt_zt_size, q_ct1);
 
+        if (!gpu::gpu_available()) {
+            // CPU fallback for ccsd_t_energy_kernel
+            // Process each (a,b,c) triple independently (parallelized over triples)
+            #pragma omp parallel for reduction(+:E_T) schedule(dynamic)
+            for (int triple_id = 0; triple_id < num_triples; triple_id++) {
+                const int a_t = d_abc[triple_id * 3];
+                const int b_t = d_abc[triple_id * 3 + 1];
+                const int c_t = d_abc[triple_id * 3 + 2];
 
-        // Launch kernel: one block per (a,b,c) triple
-        const int blockSize = 128;
-        {
-            q_ct1.submit([&](sycl::handler &cgh) {
-                sycl::local_accessor<double, 1> r3buf(sycl::range<1>(o3), cgh);
-                cgh.parallel_for(
-                    sycl::nd_range<1>(num_triples * blockSize, blockSize),
-                    [=](sycl::nd_item<1> item) {
-                        ccsd_t_energy_kernel( item, r3buf,
-                            d_F_sum, (int)F_cols, d_M_sum, (int)M_cols,
-                            d_v_oovv_t, d_t1_t, d_eps_t, nocc, nvir, d_abc,
-                            num_triples, d_block_ET, d_g_wt, d_g_zt);
-                    });
-            });
+                double d3_scale = 1.0;
+                if (a_t == c_t) d3_scale = 6.0;
+                else if (a_t == b_t || b_t == c_t) d3_scale = 2.0;
+
+                int perms[6][3] = {{a_t,b_t,c_t},{a_t,c_t,b_t},{b_t,a_t,c_t},
+                                   {b_t,c_t,a_t},{c_t,a_t,b_t},{c_t,b_t,a_t}};
+
+                const size_t block_offset = (size_t)triple_id * 6 * o3;
+                double* wt = d_g_wt + block_offset;
+                double* zt = d_g_zt + block_offset;
+                std::vector<double> r3buf(o3);
+
+                // Phase 1 & 2: for each permutation, compute wt[p] and zt[p]
+                for (int p = 0; p < 6; p++) {
+                    int aa = perms[p][0], bb = perms[p][1], cc = perms[p][2];
+
+                    // Phase 1: compute wt and wpv (stored in zt temporarily)
+                    for (int ijk = 0; ijk < o3; ijk++) {
+                        int k = ijk % nocc;
+                        int j = (ijk / nocc) % nocc;
+                        int i_t = ijk / oo;
+
+                        size_t f_row = (size_t)i_t * vv + (size_t)aa * nvir + bb;
+                        size_t f_col = ((size_t)k * nocc + j) * nvir + cc;
+                        double wval = d_F_sum[f_row * F_cols + f_col];
+
+                        size_t m_row = (size_t)aa * oo + (size_t)j * nocc + i_t;
+                        size_t m_col = (size_t)k * vv + (size_t)bb * nvir + cc;
+                        wval += d_M_sum[m_row * M_cols + m_col];
+
+                        double vval = d_v_oovv_t[((size_t)i_t * nocc + j) * vv + (size_t)aa * nvir + bb]
+                                    * d_t1_t[k * nvir + cc];
+
+                        wt[p * o3 + ijk] = wval;
+                        zt[p * o3 + ijk] = wval + 0.5 * vval;
+                    }
+                    // Phase 2a: compute r3out from wpv (stored in zt) into r3buf
+                    for (int ijk = 0; ijk < o3; ijk++) {
+                        int k = ijk % nocc;
+                        int j = (ijk / nocc) % nocc;
+                        int i_t = ijk / oo;
+                        int idx1 = (i_t*nocc+k)*nocc+j;
+                        int idx2 = (j*nocc+i_t)*nocc+k;
+                        int idx3 = (j*nocc+k)*nocc+i_t;
+                        int idx4 = (k*nocc+i_t)*nocc+j;
+                        int idx5 = (k*nocc+j)*nocc+i_t;
+
+                        r3buf[ijk] = 4.0*zt[p*o3+ijk] + zt[p*o3+idx3] + zt[p*o3+idx4]
+                                   - 2.0*zt[p*o3+idx5] - 2.0*zt[p*o3+idx1] - 2.0*zt[p*o3+idx2];
+                    }
+                    // Phase 2b: write zt[p] = r3out / D
+                    for (int ijk = 0; ijk < o3; ijk++) {
+                        int k = ijk % nocc;
+                        int j = (ijk / nocc) % nocc;
+                        int i_t = ijk / oo;
+                        double D = (d_eps_t[i_t] + d_eps_t[j] + d_eps_t[k]
+                                  - d_eps_t[nocc+perms[p][0]] - d_eps_t[nocc+perms[p][1]] - d_eps_t[nocc+perms[p][2]]) * d3_scale;
+                        zt[p * o3 + ijk] = r3buf[ijk] / D;
+                    }
+                }
+
+                // Phase 3: compute 36 dot products for energy
+                const int comp[6][6] = {
+                    {0,1,2,3,4,5}, {1,0,4,5,2,3}, {2,3,0,1,5,4},
+                    {4,5,1,0,3,2}, {3,2,5,4,0,1}, {5,4,3,2,1,0}
+                };
+
+                double triple_E = 0.0;
+                for (int q = 0; q < 6; q++) {
+                    for (int pp = 0; pp < 6; pp++) {
+                        int s = comp[q][pp];
+                        for (int r = 0; r < o3; r++) {
+                            int kr = r % nocc;
+                            int jr = (r / nocc) % nocc;
+                            int ir = r / oo;
+                            int sr;
+                            switch(s) {
+                                case 0: sr = r; break;
+                                case 1: sr = (ir*nocc+kr)*nocc+jr; break;
+                                case 2: sr = (jr*nocc+ir)*nocc+kr; break;
+                                case 3: sr = (jr*nocc+kr)*nocc+ir; break;
+                                case 4: sr = (kr*nocc+ir)*nocc+jr; break;
+                                default: sr = (kr*nocc+jr)*nocc+ir; break;
+                            }
+                            triple_E += wt[pp*o3+sr] * zt[q*o3+r];
+                        }
+                    }
+                }
+                E_T += triple_E;
+            }
+        } else {
+            // Launch kernel: one block per (a,b,c) triple
+            const int blockSize = 128;
+            {
+                q_ct1.submit([&](sycl::handler &cgh) {
+                    sycl::local_accessor<double, 1> r3buf(sycl::range<1>(o3), cgh);
+                    cgh.parallel_for(
+                        sycl::nd_range<1>(num_triples * blockSize, blockSize),
+                        [=](sycl::nd_item<1> item) {
+                            ccsd_t_energy_kernel( item, r3buf,
+                                d_F_sum, (int)F_cols, d_M_sum, (int)M_cols,
+                                d_v_oovv_t, d_t1_t, d_eps_t, nocc, nvir, d_abc,
+                                num_triples, d_block_ET, d_g_wt, d_g_zt);
+                        });
+                });
+            }
+            q_ct1.wait_and_throw();
+
+            // Download partial sums and accumulate
+            std::vector<double> block_ET(num_triples);
+            q_ct1.memcpy(block_ET.data(), d_block_ET, num_triples * sizeof(double))
+                .wait();
+            for (int i = 0; i < num_triples; i++)
+                E_T += block_ET[i];
         }
-        q_ct1.wait_and_throw();
-
-        // Download partial sums and accumulate
-        std::vector<double> block_ET(num_triples);
-        q_ct1.memcpy(block_ET.data(), d_block_ET, num_triples * sizeof(double))
-            .wait();
-
-        for (int i = 0; i < num_triples; i++)
-            E_T += block_ET[i];
 
         // Free GPU memory
         tracked_syclFree(d_g_wt);
@@ -7551,13 +9338,17 @@ ccsd_from_aoeri_via_full_moeri(const real_t *__restrict__ d_eri_ao,
 static real_t compute_ccsd_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd_algorithm, real_t* d_eri_mo_precomputed = nullptr) {
     PROFILE_FUNCTION();
 
+    const int num_frozen = rhf.get_num_frozen_core();
     const int num_occ = rhf.get_num_electrons() / 2;
     const int num_basis = rhf.get_num_basis();
     const real_t* d_C = rhf.get_coefficient_matrix().device_ptr();
     const real_t* d_eps = rhf.get_orbital_energies().device_ptr();
 
     real_t E_CCSD;
-    if (ccsd_algorithm == 2) {
+    // Frozen core only supported by ccsd_spatial_orbital (algorithm 0)
+    if (num_frozen > 0) {
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, nullptr, nullptr, d_eri_mo_precomputed, num_frozen);
+    } else if (ccsd_algorithm == 2) {
         E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, d_eri_mo_precomputed);
     } else if (ccsd_algorithm == 1) {
         E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, false, nullptr, d_eri_mo_precomputed);
@@ -7570,7 +9361,249 @@ static real_t compute_ccsd_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd_a
 }
 
 real_t ERI_Stored_RHF::compute_ccsd_energy() {
+    if (!gpu::gpu_available()) {
+        // CPU: use build_mo_eri for AO→MO transform (avoids cuBLAS-only ao2mo functions)
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+        real_t result = compute_ccsd_energy_impl(rhf_, nullptr, ccsd_algorithm_, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
     return compute_ccsd_energy_impl(rhf_, eri_matrix_.device_ptr(), ccsd_algorithm_);
+}
+
+// ----------------------------------------------------------------------------
+//  CCSD 1-RDM (Lambda density) for ERI_Stored_RHF — DMET / property analysis
+// ----------------------------------------------------------------------------
+
+// GPU kernel: trim full MO ERI from num_basis^4 to na_active^4
+// eri_trimmed[p,q,r,s] = eri_full[offset+p, offset+q, offset+r, offset+s]
+void trim_eri_frozen_core_kernel(const sycl::nd_item<1>& item,
+                                 const real_t* __restrict__ eri_full,
+                                 real_t* __restrict__ eri_trimmed,
+                                 int N_full, int na_active, int offset)
+{
+    size_t idx = item.get_global_linear_id();
+    size_t M = na_active;
+    size_t total = M * M * M * M;
+    if (idx >= total) return;
+    int s = idx % M; size_t rem = idx / M;
+    int r = rem % M; rem /= M;
+    int q = rem % M;
+    int p = (int)(rem / M);
+    size_t N = N_full;
+    eri_trimmed[idx] = eri_full[((size_t)(offset+p)*N + (offset+q))*N*N + (size_t)(offset+r)*N + (offset+s)];
+}
+
+void ERI_Stored_RHF::compute_ccsd_density() {
+    PROFILE_FUNCTION();
+    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+
+    const int num_basis = rhf_.get_num_basis();
+    const int num_occ = rhf_.get_num_electrons() / 2;  // full occupied (including frozen)
+    const int num_frozen = rhf_.get_num_frozen_core();
+    const int active_occ = num_occ - num_frozen;
+    const int num_vir = num_basis - num_occ;
+    const int na_active = active_occ + num_vir;  // active + virtual orbital count
+    const size_t N4 = (size_t)num_basis * num_basis * num_basis * num_basis;
+    const size_t t1_sz = (size_t)active_occ * num_vir;
+    const size_t t2_sz = (size_t)active_occ * active_occ * num_vir * num_vir;
+
+    std::cout << "\n---- CCSD 1-RDM (Lambda density) ----" << std::endl;
+    std::cout << "  nocc=" << num_occ;
+    if (num_frozen > 0) std::cout << " (active=" << active_occ << ", frozen=" << num_frozen << ")";
+    std::cout << " nvir=" << num_vir
+              << " nao=" << num_basis << std::endl;
+
+    const real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
+
+    // Step 1: Build full MO ERI (used by both CCSD solver and Lambda step)
+    real_t* d_eri_mo = nullptr;
+    if (gpu::gpu_available()) {
+        d_eri_mo = tracked_syclMalloc<real_t>(N4, q_ct1);
+        transform_ao_eri_to_mo_eri_4stage(eri_matrix_.device_ptr(), d_C, num_basis, d_eri_mo);
+    } else {
+        d_eri_mo = build_mo_eri(d_C, num_basis);  // CPU AO->MO via Eigen
+    }
+
+    // Step 2: Solve CCSD T amplitudes (returned as device pointers, active space dimensions)
+    real_t* d_t1 = nullptr;
+    real_t* d_t2 = nullptr;
+    real_t E_CCSD = ccsd_spatial_orbital(eri_matrix_.device_ptr(), d_C, d_eps,
+                                          num_basis, num_occ, false, nullptr,
+                                          &d_t1, &d_t2, d_eri_mo, num_frozen);
+    rhf_.set_post_hf_energy(E_CCSD);
+    std::cout << "  CCSD energy: " << std::fixed << std::setprecision(10)
+              << E_CCSD << " Ha" << std::endl;
+
+    // Step 3: Prepare ERI and epsilon for Lambda solver
+    // For frozen core: trim ERI to active+virtual space, shift epsilon pointer
+    real_t* d_eri_lambda = d_eri_mo;      // default: use full ERI
+    bool free_eri_lambda = false;
+    const real_t* d_eps_lambda = d_eps;   // default: use full epsilon
+
+    if (num_frozen > 0) {
+        // Trim MO ERI: eri_trimmed[p,q,r,s] = eri_full[F+p, F+q, F+r, F+s]
+        const size_t na4 = (size_t)na_active * na_active * na_active * na_active;
+        d_eri_lambda = tracked_syclMalloc<real_t>(na4, q_ct1);
+        free_eri_lambda = true;
+
+        if (!gpu::gpu_available()) {
+            // CPU trim
+            const size_t N3 = (size_t)num_basis * num_basis * num_basis;
+            const size_t N2 = (size_t)num_basis * num_basis;
+            #pragma omp parallel for collapse(2)
+            for (int p = 0; p < na_active; p++)
+                for (int q = 0; q < na_active; q++)
+                    for (int r = 0; r < na_active; r++)
+                        for (int s = 0; s < na_active; s++) {
+                            size_t src = (size_t)(num_frozen+p)*N3 + (size_t)(num_frozen+q)*N2
+                                       + (size_t)(num_frozen+r)*num_basis + (num_frozen+s);
+                            size_t dst = ((size_t)p*na_active*na_active + (size_t)q*na_active + r)*(size_t)na_active + s;
+                            d_eri_lambda[dst] = d_eri_mo[src];
+                        }
+        } else {
+            int threads = 256;
+            int blocks = (int)((na4 + threads - 1) / threads);
+//            trim_eri_frozen_core_kernel<<<blocks, threads>>>(d_eri_mo, d_eri_lambda,
+//                                                              num_basis, na_active, num_frozen);
+//            cudaDeviceSynchronize();
+            q_ct1.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                sycl::nd_range<1>(
+                    sycl::range<1>(blocks * threads), sycl::range<1>(threads)),
+                    [=](sycl::nd_item<1> item) {
+                        trim_eri_frozen_core_kernel(item, d_eri_mo, d_eri_lambda, num_basis,
+                                                    na_active, num_frozen); });
+            });
+
+            q_ct1.wait();
+        }
+
+        // Shift epsilon pointer past frozen orbitals
+        d_eps_lambda = d_eps + num_frozen;
+    }
+
+    // Step 4: Lambda solver (GPU when available, CPU fallback)
+    auto& D_mo = rhf_.get_ccsd_1rdm_mo();
+    auto& D_ao = rhf_.get_ccsd_1rdm_ao();
+    D_mo.assign((size_t)num_basis * num_basis, 0.0);
+    D_ao.assign((size_t)num_basis * num_basis, 0.0);
+
+    // Lambda solver outputs density in active space: na_active × na_active
+    const size_t dmo_active_sz = (size_t)na_active * na_active;
+
+    if (gpu::gpu_available()) {
+        // GPU path: keep amplitudes/eri on device, no host roundtrip
+        real_t *d_l1=nullptr, *d_l2=nullptr, *d_D_mo_active=nullptr;
+        d_l1 = tracked_syclMalloc<real_t>(t1_sz, q_ct1);
+        d_l2 = tracked_syclMalloc<real_t>(t2_sz, q_ct1);
+        d_D_mo_active = tracked_syclMalloc<real_t>(dmo_active_sz, q_ct1);
+
+        bool conv = solve_ccsd_lambda_gpu(active_occ, num_vir, d_eps_lambda, d_eri_lambda,
+                                          d_t1, d_t2, d_l1, d_l2,
+                                          100, 1e-8, 1);
+        if (!conv) std::cout << "  Warning: Lambda did not fully converge" << std::endl;
+
+        // Diagnostic ||λ|| via cuBLAS
+        {
+            real_t n1, n2;
+            real_t * p_n1 = sycl::malloc_shared<real_t>(1, q_ct1);
+            real_t * p_n2 = sycl::malloc_shared<real_t>(1, q_ct1);
+            oneapi::mkl::blas::column_major::nrm2(q_ct1, (int)t1_sz, d_l1, 1, p_n1);
+            oneapi::mkl::blas::column_major::nrm2(q_ct1, (int)t2_sz, d_l2, 1, p_n2).wait();
+            n1 = *p_n1;
+            n2 = *p_n2;
+//            cublasDnrm2(gpu::GPUHandle::cublas(), (int)t1_sz, d_l1, 1, &n1);
+//            cublasDnrm2(gpu::GPUHandle::cublas(), (int)t2_sz, d_l2, 1, &n2);
+            std::cout << "  ||l1||=" << std::scientific << std::setprecision(8) << n1
+                      << "  ||l2||=" << n2 << std::defaultfloat << std::endl;
+        }
+
+        build_ccsd_1rdm_mo_gpu(active_occ, num_vir, d_t1, d_t2, d_l1, d_l2, d_D_mo_active);
+
+        // Download active-space D_MO
+        std::vector<real_t> D_mo_active(dmo_active_sz);
+        q_ct1.memcpy(D_mo_active.data(), d_D_mo_active, dmo_active_sz * sizeof(real_t));
+
+        // Embed into full num_basis × num_basis density
+        // Frozen core orbitals: D[i,i] = 2
+        for (int i = 0; i < num_frozen; i++)
+            D_mo[i * num_basis + i] = 2.0;
+        // Active+virtual block from Lambda
+        for (int p = 0; p < na_active; p++)
+            for (int q = 0; q < na_active; q++)
+                D_mo[(num_frozen + p) * num_basis + (num_frozen + q)] = D_mo_active[p * na_active + q];
+
+        std::vector<real_t> h_C(num_basis * num_basis);
+        q_ct1.memcpy(h_C.data(), d_C, num_basis * num_basis * sizeof(real_t)).wait();
+        transform_density_mo_to_ao_cpu(num_basis, h_C.data(), D_mo.data(), D_ao.data());
+
+        tracked_syclFree(d_l1); tracked_syclFree(d_l2); tracked_syclFree(d_D_mo_active);
+    } else {
+        // CPU fallback
+        const size_t eri_lambda_sz = (num_frozen > 0)
+            ? (size_t)na_active * na_active * na_active * na_active : N4;
+        std::vector<real_t> h_t1(t1_sz), h_t2(t2_sz), h_eri_lambda(eri_lambda_sz);
+        std::vector<real_t> h_eps(num_basis), h_C(num_basis*num_basis);
+        q_ct1.memcpy(h_t1.data(),     d_t1,     t1_sz * sizeof(real_t));
+        q_ct1.memcpy(h_t2.data(),     d_t2,     t2_sz * sizeof(real_t));
+        q_ct1.memcpy(h_eri_lambda.data(), d_eri_lambda, eri_lambda_sz  * sizeof(real_t));
+        q_ct1.memcpy(h_eps.data(),    d_eps,    num_basis * sizeof(real_t));
+        q_ct1.memcpy(h_C.data(),      d_C,      num_basis*num_basis * sizeof(real_t)).wait();
+
+        std::vector<real_t> h_l1(t1_sz), h_l2(t2_sz);
+        bool conv = solve_ccsd_lambda_cpu(active_occ, num_vir,
+                                          h_eps.data() + num_frozen, h_eri_lambda.data(),
+                                          h_t1.data(), h_t2.data(),
+                                          h_l1.data(), h_l2.data(), 100, 1e-8, 1);
+        if (!conv) std::cout << "  Warning: Lambda did not fully converge" << std::endl;
+        {
+            real_t n1 = 0.0, n2 = 0.0;
+            for (size_t k = 0; k < t1_sz; k++) n1 += h_l1[k]*h_l1[k];
+            for (size_t k = 0; k < t2_sz; k++) n2 += h_l2[k]*h_l2[k];
+            std::cout << "  ||l1||=" << std::scientific << std::setprecision(8)
+                      << std::sqrt(n1) << "  ||l2||=" << std::sqrt(n2)
+                      << std::defaultfloat << std::endl;
+        }
+
+        // Build active-space density
+        std::vector<real_t> D_mo_active(dmo_active_sz, 0.0);
+        build_ccsd_1rdm_mo_cpu(active_occ, num_vir, h_t1.data(), h_t2.data(),
+                               h_l1.data(), h_l2.data(), D_mo_active.data());
+
+        // Embed into full num_basis × num_basis density
+        for (int i = 0; i < num_frozen; i++)
+            D_mo[i * num_basis + i] = 2.0;
+        for (int p = 0; p < na_active; p++)
+            for (int q = 0; q < na_active; q++)
+                D_mo[(num_frozen + p) * num_basis + (num_frozen + q)] = D_mo_active[p * na_active + q];
+
+        transform_density_mo_to_ao_cpu(num_basis, h_C.data(), D_mo.data(), D_ao.data());
+    }
+
+    // Step 5: Sanity check — Tr(D_AO @ S) should equal Ne = 2*nocc (all electrons including frozen)
+    const real_t* d_S = rhf_.get_overlap_matrix().device_ptr();
+    std::vector<real_t> h_S((size_t)num_basis * num_basis);
+    q_ct1.memcpy(h_S.data(), d_S, num_basis*num_basis*sizeof(real_t)).wait();
+    real_t trace = 0.0;
+    for (int p = 0; p < num_basis; p++)
+      for (int q = 0; q < num_basis; q++)
+        trace += D_ao[p*num_basis + q] * h_S[q*num_basis + p];
+    std::cout << "  Tr(D_AO·S) = " << std::fixed << std::setprecision(8) << trace
+              << " (expected " << (2*num_occ) << ")" << std::endl;
+
+    // Diagnostic: D_MO diagonal (for PySCF comparison)
+    std::cout << "  D_MO diagonal:";
+    for (int p = 0; p < num_basis; p++)
+        std::cout << " " << std::fixed << std::setprecision(6) << D_mo[p*num_basis + p];
+    std::cout << std::endl;
+
+    // Cleanup
+    tracked_syclFree(d_t1);
+    tracked_syclFree(d_t2);
+    if (free_eri_lambda) tracked_syclFree(d_eri_lambda);
+    tracked_syclFree(d_eri_mo);
 }
 
 real_t ERI_RI_RHF::compute_ccsd_energy() {
@@ -7602,6 +9635,7 @@ static real_t compute_ccsd_t_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd
 
     // CCSD energy calculation 
 
+    const int num_frozen = rhf.get_num_frozen_core();
     const int num_occ = rhf.get_num_electrons() / 2;
     const int num_basis = rhf.get_num_basis();
     const real_t* d_C = rhf.get_coefficient_matrix().device_ptr();
@@ -7609,7 +9643,10 @@ static real_t compute_ccsd_t_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd
     
     real_t ccsd_t_energy = 0.0;
     real_t E_CCSD;
-    if (ccsd_algorithm == 2) {
+    // Frozen core only supported by ccsd_spatial_orbital (algorithm 0)
+    if (num_frozen > 0) {
+        E_CCSD = ccsd_spatial_orbital(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, nullptr, nullptr, d_eri_mo_precomputed, num_frozen);
+    } else if (ccsd_algorithm == 2) {
         E_CCSD = ccsd_from_aoeri_via_full_moeri(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, d_eri_mo_precomputed);
     } else if (ccsd_algorithm == 1) {
         E_CCSD = ccsd_spatial_orbital_naive(d_eri, d_C, d_eps, num_basis, num_occ, true, &ccsd_t_energy, d_eri_mo_precomputed);
@@ -7625,6 +9662,12 @@ static real_t compute_ccsd_t_energy_impl(RHF& rhf, const real_t* d_eri, int ccsd
 }
 
 real_t ERI_Stored_RHF::compute_ccsd_t_energy() {
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(rhf_.get_coefficient_matrix().device_ptr(), rhf_.get_num_basis());
+        real_t result = compute_ccsd_t_energy_impl(rhf_, nullptr, ccsd_algorithm_, d_mo_eri);
+        tracked_syclFree(d_mo_eri);
+        return result;
+    }
     return compute_ccsd_t_energy_impl(rhf_, eri_matrix_.device_ptr(), ccsd_algorithm_);
 }
 

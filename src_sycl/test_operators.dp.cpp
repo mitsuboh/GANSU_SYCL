@@ -27,7 +27,7 @@ namespace gansu {
 /**
  * @brief Kernel for diagonal matrix-vector product: y = D * x
  */
-void apply_diagonal_kernel(sycl::nd_item<1> item,
+inline void apply_diagonal_kernel(sycl::nd_item<1> item,
     const real_t* d_diagonal,
     const real_t* d_input,
     real_t* d_output,
@@ -42,7 +42,7 @@ void apply_diagonal_kernel(sycl::nd_item<1> item,
 /**
  * @brief Kernel for diagonal preconditioner: y = x / D
  */
-void apply_diagonal_preconditioner_kernel(sycl::nd_item<1> item,
+inline void apply_diagonal_preconditioner_kernel(sycl::nd_item<1> item,
     const real_t* d_diagonal,
     const real_t* d_input,
     real_t* d_output,

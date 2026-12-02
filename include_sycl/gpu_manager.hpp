@@ -56,9 +56,11 @@ void transposeMatrixInPlace(real_t* d_matrix, const int size);
 void makeDiagonalMatrix(const real_t* d_vector, real_t* d_matrix, const int size);
 real_t computeMatrixTrace(const real_t* d_matrix, const int size);
 int eigenDecomposition(const real_t* d_matrix, real_t* d_eigenvalues, real_t* d_eigenvectors, const int size);
+sycl::event eigenDecomposition(sycl::queue& workq, const real_t *d_matrix, real_t *d_eigenvalues, real_t *d_eigenvectors, const int size, const std::vector<sycl::event>& deps = {});
 int eigenDecompositionNonSymmetric(const real_t* d_matrix, real_t* d_eigenvalues, real_t* d_eigenvectors, const int size);
 int partialEigenDecomposition(const real_t* d_matrix, real_t* d_eigenvalues, real_t* d_eigenvectors, const int size, const int num_eigenvalues);
 void matrixMatrixProduct(const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const int size, const bool transpose_A = false, const bool transpose_B = false, const bool accumulate=false);
+sycl::event matrixMatrixProduct(sycl::queue& q, const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const int size, const bool transpose_A = false, const bool transpose_B = false, const bool accumulate=false, const std::vector<sycl::event>& deps = {});
 void matrixMatrixProductRect(const double* d_A, const double* d_B, double* d_C, const int M, const int N, const int K, const bool transpose_A = false, const bool transpose_B = false, const bool accumulate = false, const double alpha = 1.0);
 void matrixMatrixProductBatched(const double* d_A, const double* d_B, double* d_C, const int M, const int N, const int K, const long long strideA, const long long strideB, const long long strideC, const int batchCount, const bool transpose_A = false, const bool transpose_B = false, const bool accumulate = false, const double alpha = 1.0);
 sycl::event weightedMatrixSum(sycl::queue& q, const double* d_matrix_A, const double* d_matrix_B, double* d_matrix_C, const double weight_A, const double weight_B, const int size);
@@ -151,13 +153,18 @@ void computeSqrtOverlapDensitySqrtOverlapMatrix(const real_t* d_density_matrix, 
 
 void constructERIHash(const std::vector<ShellTypeInfo>& shell_type_infos, const std::vector<ShellPairTypeInfo>& shell_pair_type_infos, const PrimitiveShell* d_primitive_shells, const real_t* d_boys_grid, const real_t* d_cgto_normalization_factors, const real_t* d_schwarz_upper_bound_factors, real_t schwarz_screening_threshold, unsigned long long* d_hash_keys, real_t* d_hash_values, size_t hash_capacity_mask, const int num_basis, const bool verbose);
 void computeFockMatrix_Hash_RHF(const real_t* d_density_matrix, const real_t* d_core_hamiltonian_matrix, const unsigned long long* d_coo_keys, const real_t* d_coo_values, size_t num_entries, real_t* d_fock_matrix, const int num_basis, const int verbose);
+/*
 void computeFockMatrix_Hash_Indexed_RHF(const real_t* d_density_matrix, const real_t* d_core_hamiltonian_matrix, const unsigned long long* d_hash_keys, const real_t* d_hash_values, const size_t* d_nonzero_indices, size_t num_nonzero, real_t* d_fock_matrix, const int num_basis, const int verbose);
+*/
 void computeFockMatrix_Hash_FullScan_RHF(const real_t* d_density_matrix, const real_t* d_core_hamiltonian_matrix, const unsigned long long* d_hash_keys, const real_t* d_hash_values, size_t hash_capacity, real_t* d_fock_matrix, const int num_basis, const int verbose);
 
 
 
 void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_t* d_coefficient_matrix, const real_t* d_L_inv,  real_t* d_decomposed_two_center_eris, const real_t* d_core_hamiltonian_matrix,  real_t* d_fock_matrix,  real_t* d_coefficient_matrix_prev, real_t* h_Z_tensor_prev, const std::vector<ShellTypeInfo>& shell_type_infos,  const std::vector<ShellPairTypeInfo>& shell_pair_type_infos,  const PrimitiveShell* h_primitive_shells,  const PrimitiveShell* d_primitive_shells,  const real_t* d_cgto_normalization_factors,  const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos,  const PrimitiveShell* d_auxiliary_primitive_shells,  const real_t* d_auxiliary_cgto_normalization_factors,  const size_t2* d_primitive_shell_pair_indices, const int num_basis, const int num_auxiliary_basis, const int num_electrons, const int num_primitive_shells, const real_t* d_boys_grid, const double schwarz_screening_threshold,  const real_t* d_schwarz_upper_bound_factors, const real_t* d_auxiliary_schwarz_upper_bound_factors,const bool verbose);
 void computeInverseByDtrsm(real_t* two_center_eris, real_t* two_center_eris_inverse, int num_auxiliary_basis);
+
+/// Solve L * X = B in place (B is overwritten with X). L is row x row lower triangular, B is row x col.
+void solve_lower_triangular(double* d_A, double* d_B, int row, int col);
 
 /// Semi-Direct RI Fock build (RHF): computes 3-center ERIs ONCE per iteration into temporary B, then BLAS-only J/K.
 void computeFockMatrix_RI_Direct_v2(
@@ -211,31 +218,43 @@ void computeSchwarzUpperBounds_for_SAD_K_computation(const std::vector<ShellType
 class GPUHandle {
 public:
     // Public accessor for thread-local SYCL queue
-    static sycl::queue& syclqueue() {
-        return instance().syclqueue_;
+    static sycl::queue& syclqueue() { return instance().queue_; }
+    static sycl::queue& profqueue() { return instance().profqueue_; }
+
+    static void flush() {
+        auto& inst = instance();
+        inst.queue_.wait_and_throw();
+        inst.profqueue_.wait_and_throw();
     }
 
 private:
-    sycl::queue syclqueue_;
+    sycl::queue queue_;
+    sycl::queue profqueue_;
 
     // Private constructor initializes the SYCL queue
     GPUHandle() {
         if (!gpu_available()) return; // CPU-only mode: no handles needed
 
         try {
-            syclqueue_ = sycl::queue(
-                sycl::default_selector_v,
-                sycl::property::queue::in_order{}
-            );
+            auto dev = sycl::device{sycl::default_selector_v};            
+
+            queue_ = sycl::queue(dev, sycl::property::queue::in_order{});
+//            queue_ = sycl::queue(dev);
+            profqueue_ = sycl::queue(dev, sycl::property_list{
+                sycl::property::queue::enable_profiling{}
+                ,sycl::property::queue::in_order{}
+            });
 //Debug
-        const auto& dev = syclqueue_.get_device();
-        const auto& ctx = syclqueue_.get_context();
+//        const auto& dev = queue_.get_device();
+        const auto& ctx = queue_.get_context();
 
         std::cout << "[SYCL Init] Device: " << dev.get_info<sycl::info::device::name>() << "\n"
                   << "[SYCL Init] Vendor: " << dev.get_info<sycl::info::device::vendor>() << "\n"
                   << "[SYCL Init] Driver: " << dev.get_info<sycl::info::device::driver_version>() << "\n"
                   << "[SYCL Init] Type: " << (dev.is_gpu() ? "GPU" : dev.is_cpu() ? "CPU" : "Other") << "\n"
-                  << "[SYCL Init] Queue: in_order = true\n"
+//                  << "[SYCL Init] Queue: in_order = true\n"
+                  << "[SYCL Init] Queue: in_order = "
+                  << (queue_.has_property<sycl::property::queue::in_order>() ? "true" : "false") << "\n"
                   << "[SYCL Init] USM support: "
                   << (dev.has(sycl::aspect::usm_device_allocations) ? "device" : "")
                   << (dev.has(sycl::aspect::usm_host_allocations) ? ", host" : "")

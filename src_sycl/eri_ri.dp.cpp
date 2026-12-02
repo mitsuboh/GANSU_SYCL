@@ -26,6 +26,7 @@
 #include "rhf.hpp"
 #include "device_host_memory.hpp"
 #include "int3c2e.hpp"
+#include "laplace_quadrature.hpp"
 #include <oneapi/mkl.hpp>
 #include <oneapi/mkl/lapack.hpp>
 
@@ -34,6 +35,13 @@
 #include "eri_stored.hpp"
 
 namespace gansu{
+
+// Forward declarations of stored-path helpers defined in eri_stored.cu.
+// These are used as CPU fallbacks by the RI-based post-HF methods.
+double mp2_from_full_moeri(
+    const double* d_eri_mo, const double* d_C, const double* d_eps,
+    int nao, int occ, int frozen = 0);
+
 
 // // #threads = M * Mvir * Maux
 
@@ -739,6 +747,14 @@ real_t ERI_RI_RHF::compute_mp2_energy() {
     real_t *d_eps = orbital_energies.device_ptr();
     const int num_auxiliary_basis = num_auxiliary_basis_;
 
+    // === CPU fallback: build full MO ERI from B and use stored MP2 ===
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(d_C, num_basis_);
+        real_t E = mp2_from_full_moeri(d_mo_eri, d_C, d_eps, num_basis_, nocc);
+        tracked_syclFree(d_mo_eri);
+        return E;
+    }
+
     // Copy B matrix to avoid in-place destruction of intermediate_matrix_B_
     const size_t B_size = (size_t)num_auxiliary_basis * num_basis_ * num_basis_;
     real_t* d_B_copy = tracked_syclMalloc<real_t>(B_size, workq);
@@ -859,6 +875,356 @@ real_t ERI_RI_RHF::compute_mp2_energy() {
 }
 
 // ============================================================
+//  Laplace-transformed MP2 from B_ia^P
+//  E_os via Laplace: ||C(t)^T C(t)||_F^2 per quadrature point
+//  E_ss via Laplace: sum_{ij} ||C_i(t)^T C_j(t)||_F^2 per point
+// ============================================================
+
+// GPU kernel: scale B_ia^P → C_ia^P(t) = B_ia^P * exp(-t * (eps[nocc+a] - eps[i]) / 2)
+void laplace_scale_B_kernel(const sycl::nd_item<1>& item,
+    const real_t* __restrict__ d_B,
+    real_t* __restrict__ d_C,
+    const real_t* __restrict__ d_eps,
+    int nocc, int nvir, int naux, double t_half)
+{
+    size_t idx = item.get_global_linear_id();
+    size_t ov = (size_t)nocc * nvir;
+    if (idx >= ov * naux) return;
+
+    size_t P = idx / ov;
+    size_t ia = idx % ov;
+    int i = (int)(ia / nvir);
+    int a = (int)(ia % nvir);
+
+    double scale = exp(-t_half * (d_eps[nocc + a] - d_eps[i]));
+    d_C[idx] = d_B[idx] * scale;
+}
+
+// Compute LT-MP2 spin components: E_os and E_ss
+// d_B: B_ia^P in column-major [nocc*nvir, naux] (after MO transform)
+// Returns {E_os, E_ss}
+static std::pair<real_t, real_t> compute_lt_mp2_spin_components(sycl::queue& workq,
+    real_t* d_B, int naux, int nocc, int nvir, const real_t* d_eps,
+    int n_laplace_points)
+{
+    const size_t ov = static_cast<size_t>(nocc) * nvir;
+    const size_t nx = static_cast<size_t>(naux) * naux;
+    const size_t total = ov * naux;
+
+    // Determine denominator range for quadrature
+    std::vector<double> h_eps(nocc + nvir);
+    workq.memcpy(h_eps.data(), d_eps, (nocc + nvir) * sizeof(double)).wait();
+
+    double eps_min = h_eps[nocc] - h_eps[nocc - 1]; // HOMO-LUMO gap
+    double eps_max = h_eps[nocc + nvir - 1] - h_eps[0]; // max denominator
+    if (eps_min < 1e-6) eps_min = 1e-6; // safety
+
+    auto quad = generate_laplace_quadrature(eps_min, eps_max, n_laplace_points);
+
+    std::cout << "  LT-MP2: " << quad.num_points << " quadrature points, "
+              << "eps_range=[" << std::scientific << std::setprecision(3)
+              << eps_min << ", " << eps_max << "]" << std::defaultfloat << std::endl;
+
+    // Allocate scaled B matrix C(t)
+    real_t* d_C = tracked_syclMalloc<real_t>(total, workq);
+
+    // Allocate X = C^T C for OS term [naux × naux]
+    real_t* d_X = tracked_syclMalloc<real_t>(nx, workq);
+
+    // Allocate N^{ij} and its transpose for exchange [naux × naux]
+    real_t* d_Nij = tracked_syclMalloc<real_t>(nx, workq);
+    real_t* d_Nij_T = tracked_syclMalloc<real_t>(nx, workq);
+
+//    cublasHandle_t handle;
+//    cublasCreate(&handle);
+    // Shared memory for DOT results
+    real_t *d_X_norm_sq = sycl::malloc_shared<real_t>(1, workq);
+    real_t *d_trN2 = sycl::malloc_shared<real_t>(1, workq);
+
+    const double alpha = 1.0, beta = 0.0;
+
+    double E_os_total = 0.0, E_ss_total = 0.0;
+    constexpr size_t threads = 256;
+    const size_t blocks = (total + threads - 1) / threads;
+
+    for (int k = 0; k < quad.num_points; k++) {
+        double t = quad.points[k];
+        double w = quad.weights[k];
+        double t_half = t / 2.0;
+
+        // Scale B → C(t): C_ia^P = B_ia^P * exp(-t/2 * (eps_a - eps_i))
+        {
+//            laplace_scale_B_kernel<<<blocks, threads>>>(d_B, d_C, d_eps, nocc, nvir, naux, t_half);
+            workq.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(blocks * threads), sycl::range<1>(threads)),
+                    [=](sycl::nd_item<1> item) {
+                        laplace_scale_B_kernel(item, d_B, d_C, d_eps, nocc, nvir, naux, t_half); });
+            });
+            workq.wait();
+        }
+
+        // === Opposite-spin (Coulomb): X = C^T C, E_os = ||X||_F^2 ===
+        // C is col-major [ov, naux], so X = C^T C is [naux, naux]
+//        cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    naux, naux, (int)ov,
+//                    &alpha, d_C, (int)ov, d_C, (int)ov,
+//                    &beta, d_X, naux);
+         oneapi::mkl::blas::column_major::gemm(workq,
+             oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+             naux, naux, (int64_t)ov,
+             alpha, d_C, (int64_t)ov, d_C, (int64_t)ov,
+             beta, d_X, (int64_t)naux);
+
+        // ||X||_F^2 = dot(X, X)
+//        double X_norm_sq = 0.0;
+//        cublasDdot(handle, naux * naux, d_X, 1, d_X, 1, &X_norm_sq);
+//        E_os_total -= w * X_norm_sq;
+        *d_X_norm_sq = 0.0;
+
+        oneapi::mkl::blas::column_major::dot(workq,
+            (int64_t)(naux * naux), d_X, 1, d_X, 1, d_X_norm_sq);
+
+        workq.wait();
+
+        E_os_total -= w * (*d_X_norm_sq);
+
+        // === Same-spin (exchange): Σ_{ij} ||C_i^T C_j||_F^2 ===
+        // C_i is a [nvir, naux] submatrix: C[i*nvir:(i+1)*nvir, :]
+        // N^{ij} = C_i^T C_j is [naux, naux]
+        // E_ex = Σ_{ij} ||N^{ij}||_F^2
+        double E_ex_t = 0.0;
+
+        for (int i = 0; i < nocc; i++) {
+            for (int j = 0; j < nocc; j++) {
+
+                const real_t* d_Ci = d_C + (size_t)i * nvir;
+                const real_t* d_Cj = d_C + (size_t)j * nvir;
+
+                // Nij = Ci^T * Cj
+                oneapi::mkl::blas::column_major::gemm(workq,
+                    oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                    naux, naux, nvir,
+                    alpha, d_Ci, (std::int64_t)ov, d_Cj, (std::int64_t)ov,
+                    beta, d_Nij, (std::int64_t)naux);
+
+                workq.wait();
+
+                // ----------------------------------
+                // Nij_T = Nij^T
+                // Column-major transpose
+                // ----------------------------------
+
+                workq.parallel_for(sycl::range<1>(nx),
+                    [=](sycl::id<1> idx) {
+                        const size_t p = idx[0];
+                        const size_t row = p % static_cast<size_t>(naux);
+                        const size_t col = p / static_cast<size_t>(naux);
+
+                        d_Nij_T[p] =d_Nij[col + row * static_cast<size_t>(naux)];
+                    }
+                );
+
+                workq.wait();
+
+                // ----------------------------------
+                // Tr(Nij^2)
+                // = dot(Nij, Nij^T)
+                // ----------------------------------
+
+                *d_trN2 = real_t(0);
+
+                oneapi::mkl::blas::column_major::dot( workq,
+                    static_cast<int64_t>(nx), d_Nij, 1, d_Nij_T, 1, d_trN2
+                );
+
+                workq.wait();
+
+                E_ex_t += static_cast<double>(*d_trN2);
+            }
+        }
+
+        // E_ss = E_os - E_exchange (for closed-shell RHF)
+        // Standard MP2: E = 2*E_os - E_exchange, so E_ss = E_os - E_exchange
+        double E_os_t = -(*d_X_norm_sq);
+        double E_ex_t_neg = -E_ex_t;
+        double E_ss_t = E_os_t - E_ex_t_neg; // = -X_norm_sq + E_ex_t
+
+        E_ss_total += w * E_ss_t;
+    }
+
+    sycl::free(d_X_norm_sq, workq);
+    sycl::free(d_trN2, workq);
+
+//    cublasDestroy(handle);
+    tracked_syclFree(d_C);
+    tracked_syclFree(d_X);
+    tracked_syclFree(d_Nij);
+    tracked_syclFree(d_Nij_T);
+
+    std::cout << "  LT-MP2: E_os = " << std::setprecision(12) << E_os_total
+              << "  E_ss = " << E_ss_total
+              << "  E_MP2 = " << (E_os_total + E_ss_total) << std::endl;
+
+    return {E_os_total, E_ss_total};
+}
+
+// LT-SOS-MP2: E_os only via Laplace — no exchange loop, DGEMM only
+static real_t compute_lt_sos_mp2_energy_from_B(sycl::queue& workq,
+    real_t* d_B, int naux, int nocc, int nvir, const real_t* d_eps,
+    int n_laplace_points)
+{
+//    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const size_t ov = (size_t)nocc * nvir;
+    const size_t total = ov * naux;
+    const size_t nx = static_cast<size_t>(naux) * naux;
+
+    std::vector<real_t> h_eps(nocc + nvir);
+    workq.memcpy(h_eps.data(), d_eps, (nocc + nvir) * sizeof(real_t)).wait();
+
+    double eps_min = h_eps[nocc] - h_eps[nocc - 1];
+    double eps_max = h_eps[nocc + nvir - 1] - h_eps[0];
+    if (eps_min < 1e-6) eps_min = 1e-6;
+
+    auto quad = generate_laplace_quadrature(eps_min, eps_max, n_laplace_points);
+
+    std::cout << "  LT-SOS-MP2: " << quad.num_points << " quadrature points" << std::endl;
+
+    real_t* d_C = tracked_syclMalloc<real_t>(total, workq);
+    real_t* d_X = tracked_syclMalloc<real_t>(nx, workq);
+
+//    cublasHandle_t handle;
+//    cublasCreate(&handle);
+    const real_t alpha = 1.0, beta = 0.0;
+
+    double E_os = 0.0;
+    constexpr size_t threads = 256;
+    const size_t blocks = (int)((total + threads - 1) / threads);
+    double *d_X_norm_sq = sycl::malloc_shared<real_t>(1, workq);
+
+    for (int k = 0; k < quad.num_points; k++) {
+        const double t_half = quad.points[k] / 2.0;
+        const double w = quad.weights[k];
+
+        // Scale B → C(t)
+//        laplace_scale_B_kernel<<<blocks, threads>>>(d_B, d_C, d_eps, nocc, nvir, naux, t_half);
+        workq.submit([&](sycl::handler& cgh) {
+            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(blocks * threads), sycl::range<1>(threads)),
+                [=](sycl::nd_item<1> item) {
+                    laplace_scale_B_kernel(item, d_B, d_C, d_eps, nocc, nvir, naux, t_half); });
+        });
+
+        // X = C^T C [naux × naux]
+//        cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    naux, naux, (int)ov,
+//                    &alpha, d_C, (int)ov, d_C, (int)ov,
+//                    &beta, d_X, naux);
+        oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+            naux, naux, (int64_t)ov,
+            alpha, d_C, (int64_t)ov, d_C, (int64_t)ov,
+            beta, d_X, (int64_t)naux);
+
+        // E_os(t) = ||X||_F^2
+//        double X_norm_sq = 0.0;
+//        cublasDdot(handle, naux * naux, d_X, 1, d_X, 1, &X_norm_sq);
+//        E_os -= w * X_norm_sq;
+        *d_X_norm_sq = 0.0;
+
+        oneapi::mkl::blas::column_major::dot(workq,
+            (int64_t)(naux * naux), d_X, 1, d_X, 1, d_X_norm_sq);
+
+        workq.wait();
+        E_os -= w * (*d_X_norm_sq);
+    }
+    sycl::free(d_X_norm_sq, workq);
+
+//    cublasDestroy(handle);
+    tracked_syclFree(d_C);
+    tracked_syclFree(d_X);
+
+    real_t E_SOS = 1.3 * E_os;
+    std::cout << "  LT-SOS-MP2: E_os = " << std::setprecision(12) << E_os
+              << "  SOS-MP2 (1.3*E_os) = " << E_SOS << std::endl;
+    return E_SOS;
+}
+
+// Helper: copy B, transform AO→MO, return B_ia^P on device (caller must free)
+real_t* ERI_RI_RHF::build_B_ia() {
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const int naux = num_auxiliary_basis_;
+
+    const size_t B_size = (size_t)naux * num_basis_ * num_basis_;
+    real_t* d_B_copy = tracked_syclMalloc<real_t>(B_size, workq);
+    workq.memcpy(d_B_copy, intermediate_matrix_B_.device_ptr(), B_size * sizeof(real_t)).wait();
+
+    real_t* d_tmp = tracked_syclMalloc<real_t>(num_basis_ * (size_t)nvir * naux, workq);
+    auto e_trans = transform_intermediate_matrix(workq, num_basis_, nocc, nvir, naux, d_C, d_B_copy, d_tmp);
+    e_trans.wait();
+    tracked_syclFree(d_tmp);
+
+    return d_B_copy;  // now contains B_ia^P [nocc*nvir, naux] col-major
+}
+
+real_t ERI_RI_RHF::compute_lt_sos_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_B_ia = build_B_ia();
+    real_t E_SOS = compute_lt_sos_mp2_energy_from_B( workq, 
+                                                     d_B_ia, num_auxiliary_basis_, nocc, nvir,
+                                                     rhf_.get_orbital_energies().device_ptr(), 30);
+    tracked_syclFree(d_B_ia);
+    return E_SOS;
+}
+
+real_t ERI_RI_RHF::compute_lt_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_B_ia = build_B_ia();
+    auto [E_os, E_ss] = compute_lt_mp2_spin_components( workq,
+                                                        d_B_ia, num_auxiliary_basis_, nocc, nvir,
+                                                        rhf_.get_orbital_energies().device_ptr(), 30);
+    tracked_syclFree(d_B_ia);
+    return E_os + E_ss;
+}
+
+real_t ERI_RI_RHF::compute_scs_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_B_ia = build_B_ia();
+    auto [E_os, E_ss] = compute_lt_mp2_spin_components(workq,
+                                                       d_B_ia, num_auxiliary_basis_, nocc, nvir,
+                                                        rhf_.get_orbital_energies().device_ptr(), 30);
+    tracked_syclFree(d_B_ia);
+    real_t E_SCS = (6.0/5.0) * E_os + (1.0/3.0) * E_ss;
+    std::cout << "  RI-SCS-MP2 (c_os=6/5, c_ss=1/3): " << std::setprecision(12) << E_SCS << std::endl;
+    return E_SCS;
+}
+
+real_t ERI_RI_RHF::compute_sos_mp2_energy() {
+    PROFILE_FUNCTION();
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_B_ia = build_B_ia();
+    auto [E_os, E_ss] = compute_lt_mp2_spin_components(workq,
+                                                       d_B_ia, num_auxiliary_basis_, nocc, nvir,
+                                                        rhf_.get_orbital_energies().device_ptr(), 30);
+    tracked_syclFree(d_B_ia);
+    real_t E_SOS = 1.3 * E_os;
+    std::cout << "  RI-SOS-MP2 (c_os=1.3): " << std::setprecision(12) << E_SOS << std::endl;
+    return E_SOS;
+}
+
+// ============================================================
 //  Common RI-MP2 computation from a given B matrix pointer.
 //  Used by Stored RI, Semi-Direct RI, and Direct RI.
 // ============================================================
@@ -883,9 +1249,9 @@ real_t compute_ri_mp2_from_B(
     size_t max_wg = workq.get_device().get_info<sycl::info::device::max_work_group_size>();
     size_t num_threads  = std::min<size_t>(1024, max_wg);
 
-    std::vector<sycl::queue> queues;
-    queues.reserve(4);
-    for(int i = 0; i < 4; i++) queues.push_back(gpu::GPUHandle::syclqueue()); 
+//    std::vector<sycl::queue> queues;
+//    queues.reserve(4);
+//    for(int i = 0; i < 4; i++) queues.push_back(gpu::GPUHandle::syclqueue()); 
 
     double *d_iajb = nullptr;
     int nocc_block = 0;
@@ -941,25 +1307,25 @@ real_t compute_ri_mp2_from_B(
         num_blocks_2 = (((size_t)(nocc_block*i + (size_t)nocc_block*(nocc_block-1)/2) * nvir) + num_threads - 1) / num_threads;
 
         auto e1 = launch_ri_rmp2_kernel<energy_kernel1>(
-            queues[0], num_blocks_1, num_threads,
+            workq, num_blocks_1, num_threads,
             nocc, nocc_block, nvir, i, num_auxiliary_basis,
             d_iajb, d_eps, d_energy,
             gemm_ev);
 
         auto e2 = launch_ri_rmp2_kernel<energy_kernel2>(
-            queues[1], num_blocks_2, num_threads,
+            workq, num_blocks_2, num_threads,
             nocc, nocc_block, nvir, i, num_auxiliary_basis,
             d_iajb, d_eps, d_energy,
             gemm_ev);
 
         auto e3 = launch_ri_rmp2_kernel<energy_kernel3>(
-            queues[2], num_blocks_3, num_threads,
+            workq, num_blocks_3, num_threads,
             nocc, nocc_block, nvir, i, num_auxiliary_basis,
             d_iajb, d_eps, d_energy,
             gemm_ev);
 
         auto e4 = launch_ri_rmp2_kernel<energy_kernel4>(
-            queues[3], num_blocks_4, num_threads,
+            workq, num_blocks_4, num_threads,
             nocc, nocc_block, nvir, i, num_auxiliary_basis,
             d_iajb, d_eps, d_energy,
             gemm_ev);
@@ -1102,6 +1468,14 @@ real_t ERI_RI_SemiDirect_RHF::compute_mp2_energy() {
     real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
     real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
 
+    // === CPU fallback: use stored B matrix cached in ERI_RI_Direct precomputation ===
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(d_C, num_basis_);
+        real_t E = mp2_from_full_moeri(d_mo_eri, d_C, d_eps, num_basis_, nocc);
+        tracked_syclFree(d_mo_eri);
+        return E;
+    }
+
     std::cout << "  [Semi-Direct RI-MP2] Building temporary B matrix..." << std::endl;
 
     real_t* d_B = build_temporary_B_matrix(
@@ -1133,6 +1507,14 @@ real_t ERI_RI_Direct_RHF::compute_mp2_energy() {
     const int nvir = num_basis_ - nocc;
     real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
     real_t* d_eps = rhf_.get_orbital_energies().device_ptr();
+
+    // === CPU fallback: use stored B matrix cached in ERI_RI_Direct precomputation ===
+    if (!gpu::gpu_available()) {
+        real_t* d_mo_eri = build_mo_eri(d_C, num_basis_);
+        real_t E = mp2_from_full_moeri(d_mo_eri, d_C, d_eps, num_basis_, nocc);
+        tracked_syclFree(d_mo_eri);
+        return E;
+    }
 
     std::cout << "  [Direct RI-MP2] Building temporary B matrix..." << std::endl;
 

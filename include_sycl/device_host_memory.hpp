@@ -41,6 +41,86 @@
 // Forward declaration for gpu_available() — avoids circular include with gpu_manager.hpp
 namespace gansu::gpu { bool gpu_available(); }
 
+/**
+ * @brief Safe memcpy that works in both GPU and CPU modes.
+ *
+ * When GPU is not available, device_ptr is actually a host pointer (from calloc),
+ * so CUDA's cudaMemcpy would fail. This transparently falls back to std::memcpy.
+ *
+ * All code should call cudaMemcpy as usual — the macro below redirects it here
+ * so no source changes are needed in individual .cu files.
+ */
+/*
+namespace gansu::detail {
+    // Store pointers to the real CUDA functions before macro override.
+    // In CPU-only builds, these point to the stubs in cuda_compat.hpp.
+    inline auto real_cudaMemcpy = ::cudaMemcpy;
+    inline auto real_cudaMemcpyAsync = ::cudaMemcpyAsync;
+    inline auto real_cudaMemset = ::cudaMemset;
+}
+*/
+
+/**
+ * @brief Safe memcpy/memset that work in both GPU and CPU fallback modes.
+ *
+ * When GPU is not available, device_ptr is actually a host pointer (from calloc),
+ * so CUDA's cudaMemcpy would fail on those addresses. These wrappers transparently
+ * fall back to std::memcpy/std::memset.
+ *
+ * The macros below redirect all existing cudaMemcpy/cudaMemset calls through these
+ * wrappers, so no per-file source changes are needed.
+ */
+inline void gansu_memcpy(void* dst, const void* src, size_t count) {
+    if (gansu::gpu::gpu_available()) {
+        sycl::queue& workq = gansu::gpu::GPUHandle::syclqueue();
+        workq.memcpy(dst, src, count).wait();
+    } else {
+        std::memcpy(dst, src, count);
+    }
+}
+
+inline sycl::event gansu_memcpy_async(void* dst, const void* src, size_t count) {
+    if (gansu::gpu::gpu_available()) {
+        sycl::queue& workq = gansu::gpu::GPUHandle::syclqueue();
+        return workq.memcpy(dst, src, count);
+    } else {
+        std::memcpy(dst, src, count);
+        return {};
+    }
+}
+
+inline void gansu_memset(void* ptr, int value, size_t count) {
+    if (gansu::gpu::gpu_available()) {
+        sycl::queue& workq = gansu::gpu::GPUHandle::syclqueue();
+        workq.memset(ptr, value, count).wait();
+    } else {
+        std::memset(ptr, value, count);
+    }
+}
+
+inline void gansu_memGetInfo(size_t* free, size_t* total) {
+    if (gansu::gpu::gpu_available()) {
+        sycl::queue& workq = gansu::gpu::GPUHandle::syclqueue();
+
+        auto mem = workq.get_device().get_info<sycl::info::device::global_mem_size>();
+        if (free)  *free  = mem;
+        if (total) *total = mem;
+    } else {
+        constexpr size_t host_mem = 64ull * 1024 * 1024 * 1024;
+        if (free)  *free  = host_mem;
+        if (total) *total = host_mem;
+    }
+}
+
+// Override CUDA memory functions globally so all existing code is safe in CPU mode.
+// real_cudaMemcpy etc. captured above still point to the originals.
+/*
+#define cudaMemcpy gansu_memcpy
+#define cudaMemcpyAsync gansu_memcpy_async
+#define cudaMemset gansu_memset
+#define cudaMemGetInfo gansu_memGetInfo
+*/
+
 namespace gansu{
 
 
@@ -893,6 +973,16 @@ template <typename T = void>
 inline auto tracked_syclMalloc(size_t n, sycl::queue& q) {
     void* raw = nullptr;
     size_t size = 0;
+    if (!gpu::gpu_available()) {
+        // CPU mode: use calloc (zero-initialized, matching cudaMemset behavior)
+        raw = static_cast<T*>(std::calloc(1, size));
+        if (!raw) {
+            throw std::runtime_error("tracked_syclMalloc: CPU calloc failed (size=" + std::to_string(size) + ")");
+        }
+        { std::lock_guard<std::mutex> lock(g_allocated_memory_map_mutex);
+          g_allocated_memory_map[raw] =  {size, &q}; }
+        SyclMemoryManager<T>::track_allocation(size);
+    }
 
     try {
         if constexpr (std::is_same_v<T, void>) {
@@ -967,7 +1057,13 @@ inline void tracked_syclFree(T* ptr) {
     }
     // Free the memory
     try {
+
+    if (!gpu::gpu_available()) {
+        // CPU mode: memory was allocated with calloc
+        std::free(ptr);
+    } else {
         sycl::free(ptr, *owning_queue);
+    }
 
         // Update statistics if free was successful and size was tracked
         if (size > 0) {

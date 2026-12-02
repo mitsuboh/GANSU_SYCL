@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -76,11 +77,11 @@ eom_mp2_extract_eri_vvov_kernel(sycl::nd_item<1>, const real_t *, real_t *, int,
 SYCL_EXTERNAL extern void
 eom_mp2_extract_eri_ooov_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
 SYCL_EXTERNAL extern void eom_mp2_extract_eri_oooo_kernel(sycl::nd_item<1>, const real_t *,
-                                                          real_t *, int, int);
+                                                          real_t *, int, int, int);
 SYCL_EXTERNAL extern void
-eom_mp2_extract_eri_vvvv_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
+eom_mp2_extract_eri_vvvv_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int, int, int);
 SYCL_EXTERNAL extern void
-eom_mp2_extract_eri_oovv_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
+eom_mp2_extract_eri_oovv_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int, int, int);
 SYCL_EXTERNAL extern void
 eom_mp2_extract_eri_ovvo_kernel(sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
 SYCL_EXTERNAL extern void eom_mp2_compute_D1_kernel(sycl::nd_item<1>, const real_t *, real_t *,
@@ -795,7 +796,7 @@ void EOMCCSDOperator::extract_eri_blocks(const real_t* d_eri_mo) {
                 sycl::nd_range<1>(blocks * threads, threads),
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_oooo_kernel(item, d_eri_mo, d_eri_oooo__ct1,
-                                                    nocc__ct2, nao__ct3);
+                                                    nocc__ct2, nao__ct3, 0);
                 });
         });
 
@@ -811,7 +812,7 @@ void EOMCCSDOperator::extract_eri_blocks(const real_t* d_eri_mo) {
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_vvvv_kernel(item, d_eri_mo, d_eri_vvvv__ct1,
                                                     nocc__ct2, nvir__ct3,
-                                                    nao__ct4);
+                                                    nao__ct4, 0, -1);
                 });
         });
 
@@ -827,7 +828,7 @@ void EOMCCSDOperator::extract_eri_blocks(const real_t* d_eri_mo) {
                 [=](sycl::nd_item<1> item) {
                     eom_mp2_extract_eri_oovv_kernel(item, d_eri_mo, d_eri_oovv__ct1,
                                                     nocc__ct2, nvir__ct3,
-                                                    nao__ct4);
+                                                    nao__ct4, 0, -1);
                 });
         });
 

@@ -376,7 +376,7 @@ SYCL_EXTERNAL void compute_nuclear_attraction_integral(const sycl::nd_item<1>& i
                         }
                     }
                 }
-                result_V = (-g_atom[atom_index].atomic_number) * coefandNorm * Norm_A * Norm_B * temp;
+                result_V = (-g_atom[atom_index].effective_charge) * coefandNorm * Norm_A * Norm_B * temp;
  
                 bool double_condition = (size_a == size_b) && (primitive_index_a != primitive_index_b);
                 AddToResultUpperTri( result_V, g_nucattr, size_a+lmn_a, size_b+lmn_b, num_basis, double_condition);

@@ -1,6 +1,7 @@
 /*
  * GANSU: GPU Accelerated Numerical Simulation Utility
  *
+ * Copyright (c) 2025-2026, Mitsuru Ikei
  * Copyright (c) 2025-2026, Hiroshima University and Fujitsu Limited
  * All rights reserved.
  *
@@ -47,13 +48,13 @@ eom_mp2_extract_eri_vvov_kernel(const sycl::nd_item<1>, const real_t *, real_t *
 SYCL_EXTERNAL extern void
 eom_mp2_extract_eri_ooov_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
 SYCL_EXTERNAL extern void
-eom_mp2_extract_eri_oovv_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
+eom_mp2_extract_eri_oovv_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int, int, int);
 SYCL_EXTERNAL extern void
 eom_mp2_extract_eri_ovvo_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
 SYCL_EXTERNAL extern void
-eom_mp2_extract_eri_vvvv_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int);
+eom_mp2_extract_eri_vvvv_kernel(const sycl::nd_item<1>, const real_t *, real_t *, int, int, int, int, int);
 SYCL_EXTERNAL extern void eom_mp2_extract_eri_oooo_kernel(const sycl::nd_item<1>, const real_t *,
-                                                          real_t *, int, int);
+                                                          real_t *, int, int, int);
 SYCL_EXTERNAL extern void eom_mp2_compute_D1_kernel(const sycl::nd_item<1>, const real_t *, real_t *,
                                                     int, int);
 SYCL_EXTERNAL extern void eom_mp2_extract_fock_kernel(const sycl::nd_item<1>, const real_t *, real_t *,
@@ -225,7 +226,7 @@ static real_t compute_cc2_energy_impl(RHF& rhf, const real_t* d_eri_ao, real_t* 
             sycl::nd_range<1>(blocks * threads, threads),
             [=](sycl::nd_item<1> item) {
                 eom_mp2_extract_eri_oovv_kernel(item, d_eri_mo, d_eri_oovv, num_occ,
-                                                num_vir, num_basis);
+                                                num_vir, num_basis, 0, -1);
             });
         blocks = (ovvo_size + threads - 1) / threads;
         workq.parallel_for(
@@ -239,14 +240,14 @@ static real_t compute_cc2_energy_impl(RHF& rhf, const real_t* d_eri_ao, real_t* 
             sycl::nd_range<1>(blocks * threads, threads),
             [=](sycl::nd_item<1> item) {
                 eom_mp2_extract_eri_vvvv_kernel(item, d_eri_mo, d_eri_vvvv, num_occ,
-                                                num_vir, num_basis);
+                                                num_vir, num_basis, 0, -1);
             });
         blocks = (oooo_size + threads - 1) / threads;
         workq.parallel_for(
             sycl::nd_range<1>(blocks * threads, threads),
             [=](sycl::nd_item<1> item) {
                 eom_mp2_extract_eri_oooo_kernel(item, d_eri_mo, d_eri_oooo, num_occ,
-                                                num_basis);
+                                                num_basis, 0);
             });
     }
 

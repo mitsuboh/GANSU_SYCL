@@ -14,6 +14,8 @@
 cmake_minimum_required(VERSION 3.31)
 project(GANSU LANGUAGES CXX)
 
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 option(ENABLE_GPU "Build with SYCL GPU support" ON)
 
 # SYCL を有効化
@@ -89,7 +91,7 @@ endif()
 find_package(MKL CONFIG REQUIRED)
 
 # --- GANSU ライブラリ ---
-set(GANSU_SOURCES
+set(SOURCES
     src_sycl/basis_set.cpp
     src_sycl/parseXYZ.cpp
     src_sycl/hf.dp.cpp
@@ -120,6 +122,9 @@ set(GANSU_SOURCES
     src_sycl/eom_mp2_operator.dp.cpp
     src_sycl/eom_mp2_schur_operator.dp.cpp
     src_sycl/eri_stored_eom_mp2.dp.cpp
+    src_sycl/ccsd_lambda.dp.cpp
+    src_sycl/ccsd_lambda_gpu.dp.cpp
+    src_sycl/progress.dp.cpp
     src_sycl/cc2_solver.dp.cpp
     src_sycl/eom_cc2_operator.dp.cpp
     src_sycl/eri_stored_cc2.dp.cpp
@@ -137,7 +142,10 @@ set(GANSU_SOURCES
     src_sycl/utils.cpp
 )
 
-add_library(gansu STATIC ${GANSU_SOURCES})
+add_library(gansu STATIC ${SOURCES})
+set_target_properties(gansu PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+)
 target_compile_definitions(gansu PRIVATE PROFILE_ENABLED CONSOLE_COLOR_ENABLED)
 if(ENABLE_GPU)
 target_compile_options(gansu PRIVATE -fsycl)
@@ -164,8 +172,45 @@ target_link_libraries(gansu PRIVATE int1e int2e int2e_hash int2c2e int3c2e int2e
         hessian_w
         )
 
+# ============================================================================
+# Shared library for C API / Python binding
+# ============================================================================
+
+set(API_SOURCE src_sycl/gansu_api.dp.cpp)
+
+add_library(gansu_shared SHARED ${API_SOURCE})
+target_compile_definitions(gansu_shared PRIVATE
+    PROFILE_ENABLED
+    CONSOLE_COLOR_ENABLED
+)
+
+if(ENABLE_GPU)
+    target_compile_options(gansu_shared PRIVATE -fsycl)
+endif()
+
+target_link_libraries(gansu_shared
+    gansu
+)
+
+set_target_properties(gansu_shared PROPERTIES
+    OUTPUT_NAME "gansu"
+    POSITION_INDEPENDENT_CODE ON
+)
+
 # --- 実行ファイル ---
-add_executable(HF_main src_sycl/HF_main.dp.cpp)
+set(MAIN_SOURCE src_sycl/HF_main.dp.cpp)
+
+add_executable(gansu_cli ${MAIN_SOURCE})
+set_target_properties(gansu_cli PROPERTIES OUTPUT_NAME "gansu")
+target_compile_definitions(gansu_cli PRIVATE PROFILE_ENABLED)
+target_compile_definitions(gansu_cli PRIVATE CONSOLE_COLOR_ENABLED)
+if(ENABLE_GPU)
+target_compile_options(gansu_cli PRIVATE -fsycl)
+endif()
+target_link_libraries(gansu_cli gansu)
+
+# Legacy name (backward compatibility)
+add_executable(HF_main ${MAIN_SOURCE})
 target_compile_definitions(HF_main PRIVATE PROFILE_ENABLED CONSOLE_COLOR_ENABLED)
 
 if(ENABLE_GPU)
