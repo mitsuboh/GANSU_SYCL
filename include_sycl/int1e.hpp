@@ -203,112 +203,111 @@ void compute_nuclear_attraction_integral(
     const real_t *g_boys_grid);
 
 
-inline void launch_overlap_kinetic_kernel(const sycl::nd_item<1>& item_ct1, int a, int b, const Int1eMethod int1e_method,
+template<Int1eMethod METHOD, int IDX>
+inline void launch_overlap_kinetic_kernel(const sycl::nd_item<1>& item_ct1, 
     real_t* g_overlap, real_t* g_kinetic, const PrimitiveShell *g_shell, const real_t* g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
                         const size_t num_threads,
                         const int num_basis)
 {
-    const int idx = b*(b+1)/2 + a;
+//    const int idx = b*(b+1)/2 + a;
 
-    switch(idx) {
-        case 0: // ss
-            if(int1e_method == int1e_md) overlap_kinetic_MDss(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSss(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    if constexpr (IDX == 0){ // ss
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDss(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSss(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSss(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 1: // sp
-            if(int1e_method == int1e_md) overlap_kinetic_MDsp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSsp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 1){ // sp
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDsp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSsp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSsp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 2: // pp
-            if(int1e_method == int1e_md) overlap_kinetic_MDpp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSpp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 2){ // pp
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDpp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSpp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSpp(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 3: // sd
-            if(int1e_method == int1e_md) overlap_kinetic_MDsd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSsd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 3){ // sd
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDsd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSsd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_MDsd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 4: // pd
-            if(int1e_method == int1e_md) overlap_kinetic_MDpd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSpd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 4){ // pd
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDpd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSpd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSpd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 5: // dd
-            if(int1e_method == int1e_md) overlap_kinetic_MDdd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSdd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 5){ // dd
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDdd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSdd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSdd(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
 #if INT1E_MAX_L >= 3
-        case 6: // sf
-            if(int1e_method == int1e_md) overlap_kinetic_MDsf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSsf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 6){ // sf
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDsf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSsf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_MDsf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 7: // pf
-            if(int1e_method == int1e_md) overlap_kinetic_MDpf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSpf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 7){ // pf
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDpf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSpf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSpf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 8: // df
-            if(int1e_method == int1e_md) overlap_kinetic_MDdf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSdf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 8){ // df
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDdf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSdf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSdf(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 9: // ff
-            if(int1e_method == int1e_md) overlap_kinetic_MDff(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSff(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 9){ // ff
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDff(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSff(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSff(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 #endif
 
 #if INT1E_MAX_L >= 4
-        case 10: // sg
-            if(int1e_method == int1e_md) overlap_kinetic_MDsg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSsg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 10){ // sg
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDsg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSsg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_MDsg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 11: // pg
-            if(int1e_method == int1e_md) overlap_kinetic_MDpg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSpg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 11){ // pg
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDpg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSpg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSpg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 12: // dg
-            if(int1e_method == int1e_md) overlap_kinetic_MDdg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSdg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 12){ // dg
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDdg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSdg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSdg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 13: // fg
-            if(int1e_method == int1e_md) overlap_kinetic_MDfg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSfg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 13){ // fg
+            if constexpr (METHOD == int1e_md) overlap_kinetic_MDfg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSfg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSfg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 
-        case 14: // gg
-            if(int1e_method == int1e_md) overlap_kinetic_MDgg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            else if(int1e_method == int1e_os) overlap_kinetic_OSgg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+    else if constexpr (IDX == 14){ // gg
+            if constexpr (METHOD == int1e_md)overlap_kinetic_MDgg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
+            else if constexpr (METHOD == int1e_os) overlap_kinetic_OSgg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
             else overlap_kinetic_OSgg(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
+    }
 #endif
 
-        default:
+    else { 
             compute_kinetic_energy_integral(item_ct1, g_overlap, g_kinetic, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, num_threads, num_basis);
-            break;
     }
 
 /*
@@ -455,21 +454,20 @@ inline void launch_overlap_kinetic_kernel(const sycl::nd_item<1>& item_ct1, int 
 */
 }
 
-inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, int a, int b, const Int1eMethod method, real_t* g_nucattr,
+template<Int1eMethod METHOD, int IDX>
+inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, real_t* g_nucattr,
                         const PrimitiveShell *g_shell, const real_t* g_cgto_normalization_factors,
                         const Atom* g_atom, const int num_atoms,
                         const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
                         const size_t num_threads,
                         const int num_basis, const real_t* g_boys_grid)
 {
+//    const int idx = b*(b+1)/2 + a;
 
-    const int idx = b*(b+1)/2 + a;
-
-    switch(idx)
     {
         // 0–5 : Hybrid = OS
-        case 0:
-            if(method == int1e_md)
+    if constexpr (IDX == 0){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDss(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -477,10 +475,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSss(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 1:
-            if(method == int1e_md)
+    else if constexpr (IDX == 1){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDsp(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -488,10 +486,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSsp(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 2:
-            if(method == int1e_md)
+    else if constexpr (IDX == 2){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDpp(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -499,10 +497,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSpp(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 3:
-            if(method == int1e_md)
+    else if constexpr (IDX == 3){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDsd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -510,10 +508,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSsd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 4:
-            if(method == int1e_md)
+    else if constexpr (IDX == 4){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDpd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -521,10 +519,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSpd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 5:
-            if(method == int1e_md)
+    else if constexpr (IDX == 5){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDdd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -532,13 +530,13 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSdd(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
 #if INT1E_MAX_L >= 3
 
         // 6–8 : Hybrid = OS
-        case 6:
-            if(method == int1e_md)
+    else if constexpr (IDX == 6){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDsf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -546,10 +544,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSsf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 7:
-            if(method == int1e_md)
+    else if constexpr (IDX == 7){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDpf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -557,10 +555,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSpf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 8:
-            if(method == int1e_md)
+    else if constexpr (IDX == 8){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDdf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -568,11 +566,11 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSdf(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
         // 9 : Hybrid = MD
-        case 9:
-            if(method == int1e_md || method == int1e_hybrid)
+    else if constexpr (IDX == 9){
+            if constexpr (METHOD == int1e_md || METHOD == int1e_hybrid)
                 nuclear_attraction_MDff(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -580,15 +578,16 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSff(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
+
 
 #endif
 
 #if INT1E_MAX_L >= 4
 
         // 10–11 : Hybrid = OS
-        case 10:
-            if(method == int1e_md)
+    else if constexpr (IDX == 10){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDsg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -596,10 +595,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSsg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 11:
-            if(method == int1e_md)
+    else if constexpr (IDX == 11){
+            if constexpr (METHOD == int1e_md)
                 nuclear_attraction_MDpg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -607,11 +606,11 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSpg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
         // 12–14 : Hybrid = MD
-        case 12:
-            if(method == int1e_md || method == int1e_hybrid)
+    else if constexpr (IDX == 12){
+            if constexpr (METHOD == int1e_md || METHOD == int1e_hybrid)
                 nuclear_attraction_MDdg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -619,10 +618,10 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSdg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
-        case 13:
-            if(method == int1e_md || method == int1e_hybrid)
+    else if constexpr (IDX == 13){
+            if constexpr (METHOD == int1e_md || METHOD == int1e_hybrid)
                 nuclear_attraction_MDfg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -630,10 +629,9 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSfg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
-
-        case 14:
-            if(method == int1e_md || method == int1e_hybrid)
+    }
+    else if constexpr (IDX == 14){
+            if constexpr (METHOD == int1e_md || METHOD == int1e_hybrid)
                 nuclear_attraction_MDgg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
@@ -641,11 +639,11 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 nuclear_attraction_OSgg(item_ct1,g_nucattr,g_shell,g_cgto_normalization_factors,
                                         g_atom,num_atoms,shell_s0,shell_s1,
                                         num_threads,num_basis,g_boys_grid);
-            break;
+    }
 
 #endif
 
-        default:
+    else {
             compute_nuclear_attraction_integral(
                 item_ct1, g_nucattr, g_shell,
                 g_cgto_normalization_factors,
@@ -653,7 +651,6 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
                 shell_s0, shell_s1,
                 num_threads, num_basis,
                 g_boys_grid);
-            break;
     }
 
 /*
@@ -735,7 +732,7 @@ inline void launch_nuclear_attraction_kernel(const sycl::nd_item<1>& item_ct1, i
     }
 */
 }
-
+}
 
 
 } // namespace gansu::gpu

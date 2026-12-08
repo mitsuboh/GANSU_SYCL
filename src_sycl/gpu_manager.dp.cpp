@@ -1289,6 +1289,128 @@ real_t computeMatrixTrace(const real_t* d_matrix, const int size) {
 }
 */
 
+template<Int1eMethod METHOD, int IDX>
+sycl::event submit_overlap_kernel(sycl::queue& workq, sycl::nd_range<1> launch_range,
+    real_t* d_overlap_matrix, real_t* d_core_hamiltonian_matrix,
+    PrimitiveShell* d_primitive_shells, real_t* d_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, size_t num_shell_pairs, int num_basis)
+//    const std::vector<sycl::event>& deps = {})
+{
+    return workq.submit([&](sycl::handler& cgh){
+//        if (!deps.empty()) cgh.depends_on(deps);
+        cgh.parallel_for(
+            launch_range,
+            [=](sycl::nd_item<1> item_ct1)
+            {
+                launch_overlap_kinetic_kernel<METHOD,IDX>(
+                    item_ct1, d_overlap_matrix, d_core_hamiltonian_matrix, d_primitive_shells,
+                    d_cgto_normalization_factors, shell_s0, shell_s1, num_shell_pairs, num_basis);
+            });
+    });
+}
+
+template<Int1eMethod METHOD, int IDX>
+sycl::event submit_nuclear_kernel(sycl::queue& workq, sycl::nd_range<1> launch_range, 
+    real_t* g_nucattr, PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+    Atom* g_atom, const int num_atoms, ShellTypeInfo shell_s0, ShellTypeInfo shell_s1,
+    size_t num_threads, int num_basis, const real_t* g_boys_grid,
+    const sycl::event& dep)
+{
+    return workq.submit([&](sycl::handler& cgh){
+        cgh.depends_on(dep);
+        cgh.parallel_for(
+            launch_range,
+            [=](sycl::nd_item<1> item_ct1)
+            {
+                launch_nuclear_attraction_kernel<METHOD, IDX>(
+                    item_ct1, g_nucattr, g_shell, g_cgto_normalization_factors,
+                    g_atom, num_atoms, shell_s0, shell_s1,
+                    num_threads, num_basis, g_boys_grid);
+            });
+    });
+}
+
+#define DISPATCH_CASE(IDX)                                            \
+case IDX: {                                                           \
+    auto e1 = submit_overlap_kernel<METHOD, IDX>(                          \
+             workq, launch_range,                                     \
+             d_overlap_matrix,                                        \
+             d_core_hamiltonian_matrix,                               \
+             d_primitive_shells,                                      \
+             d_cgto_normalization_factors,                            \
+             shell_s0, shell_s1,                                      \
+             num_shell_pairs, num_basis);                             \
+                                                                      \
+    return  submit_nuclear_kernel<METHOD, IDX>(                          \
+             workq, launch_range,                                     \
+             d_core_hamiltonian_matrix,                               \
+             d_primitive_shells,                                      \
+             d_cgto_normalization_factors,                            \
+             d_atoms, num_atoms,                                      \
+             shell_s0, shell_s1,                                      \
+             num_shell_pairs, num_basis,                              \
+             d_boys_grid, e1);                                      \
+}
+
+template<Int1eMethod METHOD>
+sycl::event dispatch_pair_idx(sycl::queue& workq, sycl::nd_range<1> launch_range,
+    real_t* d_overlap_matrix, real_t* d_core_hamiltonian_matrix, PrimitiveShell* d_primitive_shells,
+    real_t* d_cgto_normalization_factors, Atom* d_atoms, int num_atoms,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, size_t num_shell_pairs,
+    int num_basis, real_t* d_boys_grid, int idx)
+//    const std::vector<sycl::event>& deps = {})
+{
+//    sycl::event e1, e2;
+    switch(idx)
+    {
+/*    case 0: e1 = submit_overlap_kernel<METHOD,0>(workq, launch_range,
+                         d_overlap_matrix,
+                         d_core_hamiltonian_matrix, d_primitive_shells,
+                         d_cgto_normalization_factors, shell_s0, shell_s1,
+                         num_shell_pairs, num_basis);
+
+            e2 = submit_nuclear_kernel<METHOD,0>(workq, launch_range,
+                         d_core_hamiltonian_matrix, d_primitive_shells,
+                         d_cgto_normalization_factors, d_atoms, num_atoms, shell_s0,
+                         shell_s1, num_shell_pairs, num_basis, d_boys_grid, e1);
+            break;
+*/
+    DISPATCH_CASE(0); DISPATCH_CASE(1);
+    DISPATCH_CASE(2); DISPATCH_CASE(3);
+    DISPATCH_CASE(4); DISPATCH_CASE(5);
+    DISPATCH_CASE(6); DISPATCH_CASE(7);
+    DISPATCH_CASE(8); DISPATCH_CASE(9);
+    DISPATCH_CASE(10); DISPATCH_CASE(11);
+    DISPATCH_CASE(12); DISPATCH_CASE(13);
+    DISPATCH_CASE(14);
+    default: {
+    auto e1 = workq.submit([&](sycl::handler& cgh){
+//        if (!deps.empty()) cgh.depends_on(deps);
+        cgh.parallel_for(
+            launch_range,
+            [=](sycl::nd_item<1> item_ct1)
+            {
+                compute_kinetic_energy_integral(item_ct1,
+                    d_overlap_matrix, d_core_hamiltonian_matrix, d_primitive_shells,
+                    d_cgto_normalization_factors, shell_s0, shell_s1, num_shell_pairs, num_basis);  
+         });
+    });
+    return workq.submit([&](sycl::handler& cgh){
+        cgh.depends_on(e1);
+        cgh.parallel_for(
+            launch_range,
+            [=](sycl::nd_item<1> item_ct1)
+            {
+                compute_nuclear_attraction_integral(item_ct1,
+                    d_core_hamiltonian_matrix, d_primitive_shells,
+                    d_cgto_normalization_factors, d_atoms, num_atoms, shell_s0, shell_s1,
+                    num_shell_pairs, num_basis, d_boys_grid);
+            });
+    });
+    }
+
+    }
+}
 
 /**
  * @brief Compute Core Hamiltonian Matrix (one electron integrals)
@@ -1342,12 +1464,14 @@ void computeCoreHamiltonianMatrix(
     workq.memset(d_core_hamiltonian_matrix, 0, sizeof(real_t) * num_basis * num_basis) .wait();
 
     // Call the kernel functions from (s0|s1),... (e.g. (f|f), (d|f), (d|d), (s|d), (p|d), (d|d) for s, p, d, f shells)
-    std::vector<sycl::event> evs_nuclear;
+    std::vector<sycl::event> evs_nuclear = {};
+    sycl::event e1, ev_nuclear;
 
     for (int s0 = shell_type_count-1; s0 >= 0; s0--) {
         for (int s1 = shell_type_count-1; s1 >= s0; s1--) {
             const ShellTypeInfo shell_s0 = shell_type_infos[s0];
             const ShellTypeInfo shell_s1 = shell_type_infos[s1];
+            const int idx = s1*(s1+1)/2 + s0;
 
             const int num_shell_pairs = (s0==s1) ? (shell_s0.count*(shell_s0.count+1)/2) : (shell_s0.count*shell_s1.count); // the number of pairs of primitive shells = the number of threads
             const int num_blocks = (num_shell_pairs + threads_per_block - 1) / threads_per_block; // the number of blocks
@@ -1367,29 +1491,40 @@ void computeCoreHamiltonianMatrix(
             // call the kernel functions
     sycl::range<1> blocks(num_blocks);
     sycl::range<1> threads(threads_per_block);
+    sycl::nd_range<1> launch_range(blocks * threads, threads);
 
 
 //launch_overlap_kinetic_kernel( int a, int b, real_t* g_overlap, real_t* g_kinetic, const PrimitiveShell *g_shell, const real_t* g_cgto_normalization_factors, const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const size_t num_threads, const int num_basis)
-            sycl::event e1 = workq.submit([&](sycl::handler& cgh){
-            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                launch_overlap_kinetic_kernel( item_ct1,
-                    s0, s1, method, d_overlap_matrix,
-                    d_core_hamiltonian_matrix, d_primitive_shells,
-                    d_cgto_normalization_factors, shell_s0, shell_s1,
-                    num_shell_pairs, num_basis);
-            });
-            });
-            sycl::event ev_nuclear = workq.submit([&](sycl::handler& cgh){
-            cgh.depends_on(e1);
-            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                launch_nuclear_attraction_kernel( item_ct1,
-                    s0, s1, method, d_core_hamiltonian_matrix, d_primitive_shells,
-                    d_cgto_normalization_factors, d_atoms, num_atoms, shell_s0,
-                    shell_s1, num_shell_pairs, num_basis, d_boys_grid);
-            });
-            });
+
+            switch(method)
+            {
+            case int1e_md:
+                 ev_nuclear = dispatch_pair_idx<int1e_md>(workq,
+                     launch_range, d_overlap_matrix, d_core_hamiltonian_matrix,
+                     d_primitive_shells, d_cgto_normalization_factors, d_atoms, num_atoms,
+                     shell_s0, shell_s1, num_shell_pairs, num_basis, d_boys_grid,
+//                     idx, evs_nuclear);
+                     idx);
+                  break;
+
+            case int1e_os:
+                 ev_nuclear = dispatch_pair_idx<int1e_os>(workq,
+                     launch_range, d_overlap_matrix, d_core_hamiltonian_matrix,
+                     d_primitive_shells, d_cgto_normalization_factors, d_atoms, num_atoms,
+                     shell_s0, shell_s1, num_shell_pairs, num_basis, d_boys_grid,
+//                     idx, evs_nuclear);
+                     idx);
+                  break;
+
+            case int1e_hybrid:
+                 ev_nuclear = dispatch_pair_idx<int1e_hybrid>(workq,
+                     launch_range, d_overlap_matrix, d_core_hamiltonian_matrix,
+                     d_primitive_shells, d_cgto_normalization_factors, d_atoms, num_atoms,
+                     shell_s0, shell_s1, num_shell_pairs, num_basis, d_boys_grid,
+//                     idx, evs_nuclear);
+                     idx);
+                  break;
+            }
             evs_nuclear.push_back(ev_nuclear);
         }
     }
