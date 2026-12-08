@@ -86,7 +86,7 @@ void GlobalProfiler::report() {
     for (const auto& entry : executionTimes) {
         double duration_milliseconds = static_cast<double>(entry.second) / 1000;
         std::cout << entry.first << ": " 
-                  << std::setprecision(5) << duration_milliseconds << " microseconds total, "
+                  << std::setprecision(5) << duration_milliseconds << " milliseconds total, "
                   << "called " << callCounts[entry.first] << " times.\n";
     }
 }

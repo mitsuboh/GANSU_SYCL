@@ -551,26 +551,35 @@ void DavidsonSolver::orthogonalize_vectors(int start_index, int num_vectors) {
     for (int i = start_index; i < start_index + num_vectors; ++i) {
         real_t* d_vec_i = &d_subspace_vectors_[static_cast<size_t>(i) * dim_];
 
+        sycl::event last_event;
+        bool has_event = false;
         // Orthogonalize against all previous vectors
         for (int j = 0; j < i; ++j) {
             const real_t* d_vec_j = &d_subspace_vectors_[static_cast<size_t>(j) * dim_];
 
+            std::vector<sycl::event> dependencies;
+            if (has_event) dependencies.push_back(last_event);
+
             // Compute projection: proj = <v_j | v_i>
             *d_proj = 0.0;
-            dot(q, dim_, d_vec_j, 1, d_vec_i, 1, d_proj);
-            q.wait_and_throw();
+            auto d_event = dot(q, dim_, d_vec_j, 1, d_vec_i, 1, d_proj, dependencies);
+            // Host needs the projection value for axpy
+            d_event.wait_and_throw();
             real_t proj = *d_proj;
 
             // Subtract projection: v_i -= proj * v_j
             real_t alpha = -proj;
-            axpy(q, dim_, alpha, d_vec_j, 1, d_vec_i, 1);
-            q.wait_and_throw();
+            last_event = axpy(q, dim_, alpha, d_vec_j, 1, d_vec_i, 1);
+            has_event = true;
         }
 
         // Normalize v_i
+        std::vector<sycl::event> dependencies;
+        if (has_event) dependencies.push_back(last_event);
+
         *d_norm = 0.0;
-        nrm2(q, dim_, d_vec_i, 1, d_norm);
-        q.wait_and_throw();
+        auto n_event = nrm2(q, dim_, d_vec_i, 1, d_norm,dependencies);
+        n_event.wait_and_throw();
         real_t norm = *d_norm;
 
         if (norm < 1e-12) {
@@ -586,7 +595,7 @@ void DavidsonSolver::orthogonalize_vectors(int start_index, int num_vectors) {
                 h_random[k] = dist(rng);
             }
 
-            q.memcpy(d_vec_i, h_random.data(), dim_ * sizeof(real_t)).wait();
+            q.memcpy(d_vec_i, h_random.data(), dim_ * sizeof(real_t)).wait_and_throw();
 
             // Re-orthogonalize this single vector
             orthogonalize_vectors(i, 1);
@@ -594,8 +603,8 @@ void DavidsonSolver::orthogonalize_vectors(int start_index, int num_vectors) {
         }
 
         real_t inv_norm = 1.0 / norm;
-        scal(q, dim_, inv_norm, d_vec_i, 1);
-        q.wait_and_throw();
+        auto s_event = scal(q, dim_, inv_norm, d_vec_i, 1);
+        s_event.wait_and_throw();
     }
     sycl::free(d_proj, q);
     sycl::free(d_norm, q);
