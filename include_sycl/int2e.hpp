@@ -218,6 +218,79 @@ inline bool use_md_kernel() {
     return cached == 1;
 }
 
+constexpr int eri_idx(int a, int b, int c, int d){
+
+    int idx = 6;
+
+    if(a>b) std::swap(a, b);
+    if(c>d) std::swap(c, d);
+    if(a>c || (a==c && b>d)){
+        std::swap(a, c);
+        std::swap(b, d);
+    }
+
+    // S/P specialized kernels (always used)
+    if (a == 0 && b == 0 && c == 0 && d == 0) idx = 0;
+    else if (a == 0 && b == 0 && c == 0 && d == 1) idx = 1;
+    else if (a == 0 && b == 0 && c == 1 && d == 1) idx = 2;
+    else if (a == 0 && b == 1 && c == 0 && d == 1) idx = 3;
+    else if (a == 0 && b == 1 && c == 1 && d == 1) idx = 4;
+    else if (a == 1 && b == 1 && c == 1 && d == 1) idx = 5;
+
+    return idx;
+}
+
+
+template<int IDX>
+inline void launch_eri_kernel(sycl::nd_item<1> item,
+    real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2,
+    const ShellTypeInfo shell_s3, // s0=s1=s2=s3
+    const size_t num_threads, const real_t swartz_screening_threshold, const real_t* g_upper_bound_factors,
+    const int num_basis, const real_t* g_boys_grid, const size_t head_bra, const size_t head_ket, bool use_md_kernel)
+{
+    // S/P specialized kernels (always used)
+    if constexpr (IDX == 0) ssss2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    else if constexpr (IDX == 1) sssp2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    else if constexpr (IDX == 2) sspp2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    else if constexpr (IDX == 3) spsp2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    else if constexpr (IDX == 4) sppp2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    else if constexpr (IDX == 5) pppp2e( item,
+    g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+    num_threads, swartz_screening_threshold, g_upper_bound_factors,
+    num_basis, g_boys_grid, head_bra, head_ket);
+    // D+ shells: Rys quadrature or McMurchie-Davidson
+    else {
+        if (use_md_kernel){
+            MD_1T1SP( item,
+            g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+            num_threads, swartz_screening_threshold, g_upper_bound_factors,
+            num_basis, g_boys_grid, head_bra, head_ket);
+        } else {
+            RysERI( item,
+            g_int2e, g_shell, g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+            num_threads, swartz_screening_threshold, g_upper_bound_factors,
+            num_basis, g_boys_grid, head_bra, head_ket);
+        }
+    }
+}
+
+/*
 inline void launch_eri_kernel(sycl::nd_item<1> item, int a, int b, int c, int d,
 real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2, const ShellTypeInfo shell_s3, // s0=s1=s2=s3
@@ -271,6 +344,7 @@ real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalizati
         }
     }
 }
+*/
 
 
  inline void launch_schwarz_kernel(sycl::nd_item<1> item_ct1, int a, int b,

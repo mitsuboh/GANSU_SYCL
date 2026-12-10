@@ -1709,6 +1709,41 @@ size_t makeShellPairTypeInfo(const std::vector<ShellTypeInfo>& shell_type_infos,
     return num_primitive_shell_pairs;
 }
 
+template<int IDX>
+sycl::event submit_eri_kernel(sycl::queue& workq, sycl::nd_range<1> launch_range,
+    real_t* d_eri_matrix, const PrimitiveShell* d_primitive_shells, const real_t* d_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2,
+    const ShellTypeInfo shell_s3, // s0=s1=s2=s3
+    const size_t num_braket, const real_t schwarz_screening_threshold, const real_t* d_schwarz_upper_bound_factors,
+    const int num_basis, const real_t* d_boys_grid, const size_t head_bra, const size_t head_ket, bool use_md)
+{
+    return workq.submit([&](sycl::handler& cgh){
+        cgh.parallel_for(launch_range,
+            [=](sycl::nd_item<1> item_ct1) {
+            launch_eri_kernel<IDX>(item_ct1,
+              d_eri_matrix, d_primitive_shells,
+              d_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
+              shell_s3, num_braket, schwarz_screening_threshold,
+              d_schwarz_upper_bound_factors, num_basis, d_boys_grid, head_bra,
+              head_ket, use_md);
+        });
+    });
+}
+
+#define ERI_CASE(IDX) \
+case IDX: {\
+    auto ev = submit_eri_kernel<IDX>( \
+        workq, launch_range, \
+        d_eri_matrix, d_primitive_shells, \
+        d_cgto_normalization_factors, \
+        shell_s0, shell_s1, shell_s2, shell_s3, \
+        num_braket, schwarz_screening_threshold, \
+        d_schwarz_upper_bound_factors, \
+        num_basis, d_boys_grid, \
+        head_bra, head_ket, use_md); \
+    break; \
+}
+
 void computeERIMatrix(
     const std::vector<ShellTypeInfo> &shell_type_infos,
     const std::vector<ShellPairTypeInfo> &shell_pair_type_infos,
@@ -1788,19 +1823,22 @@ void computeERIMatrix(
 
       sycl::range<1> blocks(num_blocks);
       sycl::range<1> threads(threads_per_block);
+      sycl::nd_range<1> launch_range(blocks * threads, threads);
 
-          workq.submit([&](sycl::handler& cgh){
-            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                launch_eri_kernel( item_ct1,
-                  s0, s1, s2, s3,
-                  d_eri_matrix, d_primitive_shells,
-                  d_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
-                  shell_s3, num_braket, schwarz_screening_threshold,
-                  d_schwarz_upper_bound_factors, num_basis, d_boys_grid, head_bra,
-                  head_ket, use_md);
-            });
-            });
+        switch(eri_idx(s0,s1,s2,s3))
+        {
+            ERI_CASE(0); ERI_CASE(1);
+            ERI_CASE(2); ERI_CASE(3);
+            ERI_CASE(4); ERI_CASE(5);
+
+            default:
+                auto ev = submit_eri_kernel<6>(workq, launch_range,
+                d_eri_matrix, d_primitive_shells, d_cgto_normalization_factors,
+                shell_s0, shell_s1, shell_s2, shell_s3,
+                num_braket, schwarz_screening_threshold, d_schwarz_upper_bound_factors,
+                num_basis, d_boys_grid, head_bra, head_ket, use_md);
+            break;        
+        }
 
         if(verbose){
             std::cout << "(" << shell_type_to_shell_name(s0) << shell_type_to_shell_name(s1) << "|" << shell_type_to_shell_name(s2) << shell_type_to_shell_name(s3) << "): ";
