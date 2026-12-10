@@ -5209,6 +5209,25 @@ void computeThreeCenterERIs(
 #endif // !GANSU_CPU_ONLY
 }
 
+template<int IDX>
+sycl::event submit_schwarz_kernel(sycl::queue& workq, sycl::nd_range<1> launch_range,
+    const PrimitiveShell* d_primitive_shells, const real_t* d_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
+    const size_t head, const size_t num_bra, const real_t* d_boys_grid,
+    real_t* d_upper_bound_factors)
+{
+    return workq.submit([&](sycl::handler& cgh){
+            cgh.parallel_for(launch_range,
+                [=](sycl::nd_item<1> item_ct1) {
+                launch_schwarz_kernel<IDX>(item_ct1,
+                    d_primitive_shells, d_cgto_normalization_factors,
+                    shell_s0, shell_s1, head, num_bra, d_boys_grid,
+                    d_upper_bound_factors);
+            });
+            });
+}
+
+
 /**
  * @brief Compute the Schwarz upper bounds for the shell pairs.
  * @param shell_type_infos Information about the basis functions
@@ -5264,17 +5283,38 @@ void computeSchwarzUpperBounds(
 //    dpct::dim3 blocks(num_blocks,1,1);
 //    dpct::dim3 threads(threads_per_block,1,1);
             sycl::range<1> blocks(num_blocks);
+            sycl::nd_range<1> launch_range(blocks * threads, threads);
 
-            workq.submit([&](sycl::handler& cgh){
-            cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
-                       [=](sycl::nd_item<1> item_ct1) {
-                launch_schwarz_kernel( item_ct1,
-                    s0, s1,
+            switch(schwarz_idx(s0, s1))
+            {
+                case 0:
+                    submit_schwarz_kernel<0>(workq, launch_range,
                     d_primitive_shells, d_cgto_normalization_factors,
                     shell_s0, shell_s1, head, num_bra, d_boys_grid,
                     d_upper_bound_factors);
-            });
-            });
+                    break;
+
+                case 1:
+                    submit_schwarz_kernel<1>(workq, launch_range,
+                    d_primitive_shells, d_cgto_normalization_factors,
+                    shell_s0, shell_s1, head, num_bra, d_boys_grid,
+                    d_upper_bound_factors);
+                    break;
+
+                case 2:
+                    submit_schwarz_kernel<2>(workq, launch_range,
+                    d_primitive_shells, d_cgto_normalization_factors,
+                    shell_s0, shell_s1, head, num_bra, d_boys_grid,
+                    d_upper_bound_factors);
+                    break;
+
+                default:
+                    submit_schwarz_kernel<3>(workq, launch_range,
+                    d_primitive_shells, d_cgto_normalization_factors,
+                    shell_s0, shell_s1, head, num_bra, d_boys_grid,
+                    d_upper_bound_factors);
+                    break;
+            }
         }
     }
 #endif // !GANSU_CPU_ONLY

@@ -346,28 +346,40 @@ real_t* g_int2e, const PrimitiveShell* g_shell, const real_t* g_cgto_normalizati
 }
 */
 
+constexpr int schwarz_idx(int a, int b)
+{
+    if (a > b) std::swap(a, b);
 
- inline void launch_schwarz_kernel(sycl::nd_item<1> item_ct1, int a, int b,
+    if (a == 0 && b == 0) return 0;  // ss
+    if (a == 0 && b == 1) return 1;  // sp
+    if (a == 1 && b == 1) return 2;  // pp
+
+    return 3;                        // general
+}
+
+template<int IDX>
+inline void launch_schwarz_kernel(sycl::nd_item<1> item_ct1,
     const PrimitiveShell* g_shell, const real_t* g_cgto_normalization_factors,
     const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1,
     const size_t head, const size_t num_ss, const real_t* g_boys_grid,
     real_t* g_upper_bound_factors)
 {
-    if(a > b) std::swap(a, b);
-    if (a == 0 && b == 0) get_schwarz_upper_bound_factors_ss(item_ct1,
-    g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
-    head, num_ss, g_boys_grid, g_upper_bound_factors);
-    else if (a == 0 &&
-             b == 1) get_schwarz_upper_bound_factors_sp(item_ct1,
-    g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
-    head, num_ss, g_boys_grid, g_upper_bound_factors);
-    else if (a == 1 &&
-             b == 1) get_schwarz_upper_bound_factors_pp(item_ct1,
-    g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
-    head, num_ss, g_boys_grid, g_upper_bound_factors);
-    else get_schwarz_upper_bound_factors_general(item_ct1,
-    g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
-    head, num_ss, g_boys_grid, g_upper_bound_factors);
+    if constexpr (IDX == 0)
+        get_schwarz_upper_bound_factors_ss(item_ct1,
+        g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
+        head, num_ss, g_boys_grid, g_upper_bound_factors);
+    else if constexpr (IDX == 1)
+             get_schwarz_upper_bound_factors_sp(item_ct1,
+             g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
+             head, num_ss, g_boys_grid, g_upper_bound_factors);
+    else if constexpr (IDX == 2)
+             get_schwarz_upper_bound_factors_pp(item_ct1,
+             g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
+             head, num_ss, g_boys_grid, g_upper_bound_factors);
+    else
+             get_schwarz_upper_bound_factors_general(item_ct1,
+             g_shell, g_cgto_normalization_factors, shell_s0, shell_s1,
+             head, num_ss, g_boys_grid, g_upper_bound_factors);
 }
 
 
