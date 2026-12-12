@@ -2611,15 +2611,79 @@ void choleskyDecomposition(double* d_A, const int N) {
         THROW_EXCEPTION(std::string("Failed to allocate device memory for workspace: ") + std::string(cudaGetErrorString(err)));
     }
 
-    // Perform Cholesky decomposition (A -> L, overwriting lower triangular part)
+    // Save a copy of A before Cholesky (potrf destroys input on failure)
+    double* d_A_backup;
+    gansu::tracked_cudaMalloc(&d_A_backup, (size_t)N * N * sizeof(double));
+    cudaMemcpy(d_A_backup, d_A, (size_t)N * N * sizeof(double), cudaMemcpyDeviceToDevice);
+
+    // Attempt Cholesky decomposition
     cusolverDnDpotrf(cusolverHandle, CUBLAS_FILL_MODE_UPPER, N, d_A, N, d_work, lwork, d_info);
+
+    int h_info;
+    cudaMemcpy(&h_info, d_info, sizeof(int), cudaMemcpyDeviceToHost);
+
+    if (h_info != 0) {
+        // Cholesky failed — regularize with diagonal shift and retry
+        std::cerr << "[RI] Cholesky failed (info=" << h_info
+                  << "). Applying diagonal regularization." << std::endl;
+
+        // Restore original matrix
+        cudaMemcpy(d_A, d_A_backup, (size_t)N * N * sizeof(double), cudaMemcpyDeviceToDevice);
+
+        // Find max diagonal element for relative shift
+        std::vector<double> diag(N);
+        std::vector<double> A_host((size_t)N * N);
+        cudaMemcpy(A_host.data(), d_A, (size_t)N * N * sizeof(double), cudaMemcpyDeviceToHost);
+        double max_diag = 0.0;
+        for (int i = 0; i < N; i++) {
+            diag[i] = A_host[i * N + i];
+            if (diag[i] > max_diag) max_diag = diag[i];
+        }
+
+        // Add shift: A' = A + ε*I, ε = 1e-8 * max_diag
+        double shift = 1e-8 * max_diag;
+        for (int i = 0; i < N; i++)
+            A_host[i * N + i] += shift;
+        cudaMemcpy(d_A, A_host.data(), (size_t)N * N * sizeof(double), cudaMemcpyHostToDevice);
+
+        std::cerr << "[RI] Diagonal shift = " << shift << " (max_diag = " << max_diag << ")" << std::endl;
+
+        // Retry Cholesky
+        cusolverDnDpotrf_bufferSize(cusolverHandle, CUBLAS_FILL_MODE_UPPER, N, d_A, N, &lwork);
+        gansu::tracked_cudaFree(d_work);
+        gansu::tracked_cudaMalloc(&d_work, lwork * sizeof(double));
+        cusolverDnDpotrf(cusolverHandle, CUBLAS_FILL_MODE_UPPER, N, d_A, N, d_work, lwork, d_info);
+        cudaMemcpy(&h_info, d_info, sizeof(int), cudaMemcpyDeviceToHost);
+
+        if (h_info != 0) {
+            // Still failing — try larger shift
+            std::cerr << "[RI] Retry failed (info=" << h_info << "). Trying larger shift." << std::endl;
+            cudaMemcpy(d_A, d_A_backup, (size_t)N * N * sizeof(double), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(A_host.data(), d_A, (size_t)N * N * sizeof(double), cudaMemcpyDeviceToHost);
+            shift = 1e-6 * max_diag;
+            for (int i = 0; i < N; i++)
+                A_host[i * N + i] += shift;
+            cudaMemcpy(d_A, A_host.data(), (size_t)N * N * sizeof(double), cudaMemcpyHostToDevice);
+            std::cerr << "[RI] Diagonal shift = " << shift << std::endl;
+            cusolverDnDpotrf(cusolverHandle, CUBLAS_FILL_MODE_UPPER, N, d_A, N, d_work, lwork, d_info);
+            cudaMemcpy(&h_info, d_info, sizeof(int), cudaMemcpyDeviceToHost);
+            if (h_info != 0) {
+                std::cerr << "[RI] ERROR: Cholesky still failed after regularization." << std::endl;
+            }
+        }
+
+        if (h_info == 0) {
+            std::cerr << "[RI] Cholesky succeeded after regularization." << std::endl;
+        }
+    }
+
+    gansu::tracked_cudaFree(d_A_backup);
 
     // Set zero to the upper triangular part
     const int num_threads = 256;
     const int num_blocks = (N * N + num_threads - 1) / num_threads;
 
     setZeroUpperTriangle<<<num_blocks, num_threads>>>(d_A, N);
-
 
     // Cleanup
     gansu::tracked_cudaFree(d_work);
@@ -3770,6 +3834,76 @@ void computeThreeCenterERIs(
     for (int i = 0; i < num_kernels; i++) {
         cudaStreamDestroy(streams[i]);
     }
+#endif // !GANSU_CPU_ONLY
+}
+
+/**
+ * @brief Compute 3-center ERIs for a single auxiliary shell type into a chunk buffer.
+ *
+ * Uses pointer-offset trick: the kernel writes to g_result[r * nbas² + ...] where r = c->basis_index.
+ * By passing (d_chunk - aux_basis_offset * nbas²) as the output pointer, the actual writes
+ * land at d_chunk[(r - aux_basis_offset) * nbas² + ...], giving a compact [nfunc_chunk × nbas²] output.
+ */
+void computeThreeCenterERIs_for_aux_type(
+    const std::vector<ShellTypeInfo>& shell_type_infos,
+    const std::vector<ShellPairTypeInfo>& shell_pair_type_infos,
+    const PrimitiveShell* d_primitive_shells,
+    const real_t* d_cgto_normalization_factors,
+    const ShellTypeInfo& aux_shell_info,
+    int aux_type_angular_momentum,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    real_t* d_chunk,
+    const size_t2* d_primitive_shell_pair_indices,
+    const int num_basis,
+    const int num_auxiliary_basis,
+    const real_t* d_boys_grid,
+    const real_t* d_schwarz_upper_bound_factors,
+    const real_t* d_auxiliary_schwarz_upper_bound_factors,
+    const real_t schwarz_screening_threshold,
+    size_t aux_basis_offset,
+    int nfunc_chunk,
+    cudaStream_t stream)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) return;
+
+    const int threads_per_block = 128;
+    const int shell_type_count = shell_type_infos.size();
+
+    // Apply pointer offset so kernel writes land in the compact chunk buffer
+    real_t* d_output_shifted = d_chunk - (size_t)aux_basis_offset * (size_t)num_basis * (size_t)num_basis;
+
+    const int s2 = aux_type_angular_momentum;
+    const ShellTypeInfo shell_s2 = aux_shell_info;
+
+    // Launch all kernels on the provided stream (caller manages synchronization)
+    for (int s0 = 0; s0 < shell_type_count; ++s0) {
+        for (int s1 = s0; s1 < shell_type_count; ++s1) {
+            const ShellTypeInfo shell_s0 = shell_type_infos[s0];
+            const ShellTypeInfo shell_s1 = shell_type_infos[s1];
+
+            const size_t num_tasks = ((s0 == s1)
+                ? ((size_t)shell_s0.count * (shell_s0.count + 1) / 2)
+                : ((size_t)shell_s0.count * shell_s1.count)) * (size_t)shell_s2.count;
+            const size_t num_blocks = (num_tasks + threads_per_block - 1) / threads_per_block;
+
+            const int pair_idx = calcIdx_triangular_(s0, s1, shell_type_count);
+
+            gpu::get_3center_kernel(s0, s1, s2)<<<num_blocks, threads_per_block, 0, stream>>>(
+                d_output_shifted, d_primitive_shells, d_auxiliary_primitive_shells,
+                d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
+                shell_s0, shell_s1, shell_s2,
+                num_tasks, num_basis,
+                &d_primitive_shell_pair_indices[shell_pair_type_infos[pair_idx].start_index],
+                &d_schwarz_upper_bound_factors[shell_pair_type_infos[pair_idx].start_index],
+                d_auxiliary_schwarz_upper_bound_factors,
+                schwarz_screening_threshold,
+                num_auxiliary_basis,
+                d_boys_grid);
+        }
+    }
+    // No synchronization here — caller is responsible
 #endif // !GANSU_CPU_ONLY
 }
 

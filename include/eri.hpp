@@ -200,6 +200,14 @@ public:
         THROW_EXCEPTION("ADC(2) computation is not supported for the selected ERI method.");
     }
 
+    virtual void compute_sos_adc2(int n_states){
+        THROW_EXCEPTION("SOS-ADC(2) computation is not supported for the selected ERI method.");
+    }
+
+    virtual void compute_sos_laplace_adc2(int n_states){
+        THROW_EXCEPTION("SOS-Laplace-ADC(2) computation is not supported for the selected ERI method.");
+    }
+
     virtual void compute_adc2x(int n_states){
         THROW_EXCEPTION("ADC(2)-x computation is not supported for the selected ERI method.");
     }
@@ -294,11 +302,20 @@ class ERI_RI: public ERI {
 public:
 
     ERI_RI(const HF& hf, const Molecular& auxiliary_molecular); ///< Constructor
-    
+
+    /// Lightweight constructor: skips allocation of intermediate_matrix_B_, d_tmp1_, d_tmp2_.
+    /// Used by distributed subclasses that don't need single-GPU workspace.
+    struct LightweightTag {};
+    ERI_RI(const HF& hf, const Molecular& auxiliary_molecular, LightweightTag); ///< Lightweight constructor
+
     ERI_RI(const ERI_RI&) = delete; ///< copy constructor is deleted
     virtual ~ERI_RI(); ///< destructor
 
     void precomputation() override;
+
+    /// Compute only Schwarz bounds, shell pair indices, and auxiliary Schwarz (no full B).
+    /// Subclasses (e.g., distributed) can call this instead of precomputation() to skip full B build.
+    void precompute_schwarz_and_shell_pairs();
 
     DeviceHostMemory<PrimitiveShell>& get_auxiliary_primitive_shells() { return auxiliary_primitive_shells_; } ///< Get the auxiliary primitive shells
     int get_num_auxiliary_basis() { return num_auxiliary_basis_; }
@@ -331,6 +348,8 @@ public:
          || method == PostHFMethod::CCSD_T
          || method == PostHFMethod::CIS
          || method == PostHFMethod::ADC2
+         || method == PostHFMethod::SOS_ADC2
+         || method == PostHFMethod::LT_SOS_ADC2
          || method == PostHFMethod::ADC2X
          || method == PostHFMethod::EOM_MP2
          || method == PostHFMethod::EOM_CC2
@@ -357,6 +376,11 @@ protected:
     // Suzuki.
     DeviceHostMemory<real_t> schwarz_upper_bound_factors;
     DeviceHostMemory<real_t> auxiliary_schwarz_upper_bound_factors;
+
+    /// Persistent shell pair indices (reused by distributed multi-GPU builds)
+    size_t2* d_persistent_shell_pair_indices_ = nullptr;
+    size_t num_persistent_shell_pairs_ = 0;
+
     // DeviceHostMemory<real_t> two_center_eri_;
     // DeviceHostMemory<real_t> three_center_eri_;
 
@@ -411,6 +435,8 @@ public:
          || method == PostHFMethod::CCSD_T
          || method == PostHFMethod::CIS
          || method == PostHFMethod::ADC2
+         || method == PostHFMethod::SOS_ADC2
+         || method == PostHFMethod::LT_SOS_ADC2
          || method == PostHFMethod::ADC2X
          || method == PostHFMethod::EOM_MP2
          || method == PostHFMethod::EOM_CC2
@@ -488,6 +514,8 @@ public:
          || method == PostHFMethod::CCSD_T
          || method == PostHFMethod::CIS
          || method == PostHFMethod::ADC2
+         || method == PostHFMethod::SOS_ADC2
+         || method == PostHFMethod::LT_SOS_ADC2
          || method == PostHFMethod::ADC2X
          || method == PostHFMethod::EOM_MP2
          || method == PostHFMethod::EOM_CC2

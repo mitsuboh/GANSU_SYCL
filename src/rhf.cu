@@ -22,6 +22,9 @@
 #include "progress.hpp"
 #include <cassert>
 #include "ao2mo.cuh"
+#ifdef GANSU_MULTI_GPU
+#include "multi_gpu_manager.hpp"
+#endif
 
 #include <limits> // numeric_limits<double>::max();
 #include <iomanip> // std::setprecision
@@ -30,6 +33,7 @@
 #include "minao.hpp"
 
 #include "utils.hpp" // THROW_EXCEPTION
+#include "ecp_integrals.hpp"
 namespace gansu{
 
 
@@ -101,7 +105,21 @@ RHF::RHF(const Molecular& molecular, const ParameterManager& parameters) :
         BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
         Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
         std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
+#ifdef GANSU_MULTI_GPU
+        {
+            auto& mgr = MultiGpuManager::instance();
+            if (!mgr.num_devices()) {
+                int num_gpus = parameters.get<int>("num_gpus");
+                mgr.initialize(num_gpus);
+            }
+            std::cout << "[RI] " << mgr.num_devices() << " device(s)" << std::endl;
+            auto eri = std::make_unique<ERI_RI_Distributed_RHF>(*this, auxiliary_molecular);
+            eri->set_storage_mode(ERI_RI_Distributed_RHF::StorageMode::GPU_Resident);
+            set_eri_method(std::move(eri));
+        }
+#else
         set_eri_method(std::make_unique<ERI_RI_RHF>(*this, auxiliary_molecular));
+#endif
     }else if(eri_method == "direct"){
         set_eri_method(std::make_unique<ERI_Direct_RHF>(*this));
     }else if(eri_method == "hash"){
@@ -119,13 +137,41 @@ RHF::RHF(const Molecular& molecular, const ParameterManager& parameters) :
         BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
         Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
         std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
+#ifdef GANSU_MULTI_GPU
+        {
+            auto& mgr = MultiGpuManager::instance();
+            if (!mgr.num_devices()) {
+                int num_gpus = parameters.get<int>("num_gpus");
+                mgr.initialize(num_gpus);
+            }
+            std::cout << "[Direct-RI] On-the-fly mode (" << mgr.num_devices() << " device(s))" << std::endl;
+            auto eri = std::make_unique<ERI_RI_Distributed_RHF>(*this, auxiliary_molecular);
+            eri->set_storage_mode(ERI_RI_Distributed_RHF::StorageMode::OnTheFly);
+            set_eri_method(std::move(eri));
+        }
+#else
         set_eri_method(std::make_unique<ERI_RI_Direct_RHF>(*this, auxiliary_molecular));
+#endif
     }else if(eri_method == "semi_direct_ri"){
         const std::string auxiliary_gbsfilename = parameters.get<std::string>("auxiliary_gbsfilename");
         BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
         Molecular auxiliary_molecular(molecular.get_atoms(), aux_basis);
         std::cout << "[RI] Auxiliary basis: " << auxiliary_molecular.get_num_basis() << " functions" << std::endl;
+#ifdef GANSU_MULTI_GPU
+        {
+            auto& mgr = MultiGpuManager::instance();
+            if (!mgr.num_devices()) {
+                int num_gpus = parameters.get<int>("num_gpus");
+                mgr.initialize(num_gpus);
+            }
+            std::cout << "[Semi-Direct-RI] On-the-fly mode (" << mgr.num_devices() << " device(s))" << std::endl;
+            auto eri = std::make_unique<ERI_RI_Distributed_RHF>(*this, auxiliary_molecular);
+            eri->set_storage_mode(ERI_RI_Distributed_RHF::StorageMode::OnTheFly);
+            set_eri_method(std::move(eri));
+        }
+#else
         set_eri_method(std::make_unique<ERI_RI_SemiDirect_RHF>(*this, auxiliary_molecular));
+#endif
     }else if(eri_method == "hash_ri"){
         const std::string auxiliary_gbsfilename = parameters.get<std::string>("auxiliary_gbsfilename");
         BasisSet aux_basis = get_auxiliary_basis(molecular, auxiliary_gbsfilename);
@@ -221,6 +267,10 @@ void RHF::post_process_after_scf() {
         eri_method_->compute_cis(get_n_excited_states());
     }else if(post_hf_method == PostHFMethod::ADC2){
         eri_method_->compute_adc2(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::SOS_ADC2){
+        eri_method_->compute_sos_adc2(get_n_excited_states());
+    }else if(post_hf_method == PostHFMethod::LT_SOS_ADC2){
+        eri_method_->compute_sos_laplace_adc2(get_n_excited_states());
     }else if(post_hf_method == PostHFMethod::ADC2X){
         eri_method_->compute_adc2x(get_n_excited_states());
     }else if(post_hf_method == PostHFMethod::EOM_MP2){
@@ -840,7 +890,7 @@ std::vector<double> RHF::compute_Energy_Gradient() {
     }
 
     // HF gradient (default)
-    return gpu::computeEnergyGradient_RHF(
+    auto gradient = gpu::computeEnergyGradient_RHF(
         shell_type_infos,
         shell_pair_type_infos,
         atoms.device_ptr(),
@@ -855,6 +905,25 @@ std::vector<double> RHF::compute_Energy_Gradient() {
         num_electrons,
         verbose
     );
+
+    // Add ECP gradient contribution if present
+    if (has_ecp_) {
+        density_matrix.toHost();
+        primitive_shells.toHost();
+        cgto_normalization_factors.toHost();
+        atoms.toHost();
+
+        ecp_integral::compute_ecp_gradient(
+            primitive_shells.host_ptr(), primitive_shells.size(),
+            cgto_normalization_factors.host_ptr(),
+            num_basis,
+            atoms.host_ptr(), atoms.size(),
+            ecp_data_,
+            density_matrix.host_ptr(),
+            gradient.data());
+    }
+
+    return gradient;
 }
 
 
@@ -937,14 +1006,16 @@ void RHF::report() {
     std::cout << std::endl;
     std::cout << "[Calculation Summary]" << std::endl;
     std::cout << "Method: Restricted Hartree-Fock (RHF)" << std::endl;
-    std::cout << "Schwarz screening threshold: " << schwarz_screening_threshold << std::endl;
+    std::cout << "Schwarz screening threshold: " << std::scientific << std::setprecision(2) << schwarz_screening_threshold << std::endl;
     std::cout << "Initial guess method: " << initial_guess_method_ << std::endl;
     std::cout << "Convergence algorithm: " << convergence_method_->get_algorithm_name() << std::endl;
     std::cout << "Number of iterations: " << iter_ << std::endl;
-    std::cout << "Convergence criterion: " << convergence_energy_threshold << std::endl;
-    std::cout << "Energy difference: " << energy_difference_ << std::endl;
+    std::cout << "Convergence criterion: " << std::scientific << std::setprecision(2) << convergence_energy_threshold << std::endl;
+    std::cout << "Energy difference: " << std::scientific << std::setprecision(2) << energy_difference_ << std::endl;
+    std::cout << std::fixed;
     std::cout << "Energy (without nuclear repulsion): " << std::setprecision(17) << get_energy() << " [hartree]" << std::endl;
     std::cout << "Total Energy: " << std::setprecision(17) << get_total_energy() << " [hartree]" << std::endl;
+    std::cout << std::defaultfloat;
     std::cout << "Computing time: " << std::setprecision(5) << get_solve_time_in_milliseconds() << " [ms]" << std::endl;
 
     if(get_post_hf_method() != PostHFMethod::None){

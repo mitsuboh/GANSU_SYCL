@@ -17,6 +17,7 @@ project(GANSU LANGUAGES CXX)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(ENABLE_GPU "Build with SYCL GPU support" ON)
+option(ENABLE_MULTI_GPU "Build with multi-GPU support (requires NCCL)" OFF)
 
 # SYCL を有効化
 #add_compile_options(-fsycl -g -O0)
@@ -140,6 +141,14 @@ set(SOURCES
     src_sycl/fci.dp.cpp
     src_sycl/test_operators.dp.cpp
     src_sycl/utils.cpp
+#    src/ecp_integrals.cpp
+#    src/ecp_integrals_gpu.cu
+#    src/sos_laplace_adc2_operator.cu
+#    src/ri_adc2_schur_operator.cu
+#    src/ri_adc2_schur_distributed_operator.cu
+#    src/sos_laplace_adc2_distributed_operator.cu
+#    src/multi_gpu_manager.cu
+#    src/eri_ri_distributed.cu
 )
 
 add_library(gansu STATIC ${SOURCES})
@@ -171,6 +180,27 @@ target_link_libraries(gansu PRIVATE int1e int2e int2e_hash int2c2e int3c2e int2e
         hessian_v
         hessian_w
         )
+
+#if(ENABLE_GPU)
+#    target_link_libraries(gansu cublas cusolver ${CUDA_LIBRARIES})
+#    # Delay-load cuBLAS/cuSOLVER DLLs (Windows only) so binary runs without GPU
+#    if(WIN32)
+#        target_link_options(gansu PUBLIC /DELAYLOAD:cublas64_12.dll /DELAYLOAD:cusolver64_11.dll)
+#        target_link_libraries(gansu delayimp)
+#    endif()
+#    # Multi-GPU support (NCCL)
+#    if(ENABLE_MULTI_GPU)
+#        find_library(NCCL_LIBRARY nccl HINTS ${CUDAToolkit_LIBRARY_DIR} ${CUDA_TOOLKIT_ROOT_DIR}/lib64)
+#        if(NCCL_LIBRARY)
+#            target_compile_definitions(gansu PUBLIC GANSU_MULTI_GPU)
+#            target_link_libraries(gansu ${NCCL_LIBRARY})
+#            message(STATUS "Multi-GPU enabled: NCCL found at ${NCCL_LIBRARY}")
+#        else()
+#            message(WARNING "ENABLE_MULTI_GPU is ON but NCCL not found. Multi-GPU disabled.")
+#        endif()
+#    endif()
+#endif()
+
 
 # ============================================================================
 # Shared library for C API / Python binding
