@@ -141,8 +141,8 @@ set(SOURCES
     src_sycl/fci.dp.cpp
     src_sycl/test_operators.dp.cpp
     src_sycl/utils.cpp
-#    src/ecp_integrals.cpp
-#    src/ecp_integrals_gpu.cu
+    src_sycl/ecp_integrals.cpp
+    src_sycl/ecp_integrals_gpu.dp.cpp
 #    src/sos_laplace_adc2_operator.cu
 #    src/ri_adc2_schur_operator.cu
 #    src/ri_adc2_schur_distributed_operator.cu

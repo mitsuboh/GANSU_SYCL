@@ -18,11 +18,11 @@
 all: gansu
 
 # --- C++ build ---
-gansu: build/Makefile
-	cd build && $(MAKE) -j gansu_cli gansu_shared HF_main
+gansu: build_sycl/Makefile
+	cd build_sycl && $(MAKE) -j gansu_cli gansu_shared HF_main
 
-build/Makefile:
-	mkdir -p build && cd build && cmake ..
+build_sycl/Makefile:
+	mkdir -p build_sycl && cd build_sycl && cmake ..
 
 # --- Start UI server ---
 serve:
@@ -30,4 +30,4 @@ serve:
 
 # --- Clean ---
 clean:
-	cd build && $(MAKE) clean 2>/dev/null || true
+	cd build_sycl && $(MAKE) clean 2>/dev/null || true
