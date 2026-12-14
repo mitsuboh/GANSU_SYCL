@@ -23,24 +23,13 @@
 #include <cmath>
 #include <cstdio>
 
+#include "gpu_atomic.hpp"
 #include "gradients.hpp"
 
 
 namespace gansu::gpu{
 
 // Wapp  atomicADD
-template <typename T>
-inline T atomic_add(T* addr, T value) noexcept                                                                                         
-{
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::device,
-        sycl::access::address_space::global_space>
-        atom(*addr);
-
-    return atom.fetch_add(value);
-}
 
 #define atomicAdd atomic_add
 

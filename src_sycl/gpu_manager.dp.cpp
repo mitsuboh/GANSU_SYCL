@@ -60,8 +60,7 @@ static bool g_gpu_initialized = false;
 static sycl::queue g_gpu_queue;
 
 void initialize_gpu() {
-    if (g_gpu_initialized)
-        return;
+    if (g_gpu_initialized) return;
     g_gpu_initialized = true;
 
 #ifdef GANSU_CPU_ONLY
@@ -70,8 +69,9 @@ void initialize_gpu() {
     try {
         // Find all GPU devices
         auto gpu_devices = sycl::device::get_devices(sycl::info::device_type::gpu);
+        int device_count = static_cast<int>(gpu_devices.size());
 
-        if (!gpu_devices.empty()) {
+        if (device_count > 0) {
             // Select first GPU
             sycl::device dev = gpu_devices[0];
             // Create queue
@@ -85,7 +85,6 @@ void initialize_gpu() {
             g_gpu_available = false;
             std::cout << "No GPU detected. " << "Using CPU (Eigen + OpenMP) backend." << std::endl;
         }
-        g_gpu_initialized = true;
     }
     catch (const sycl::exception& e) {
         g_gpu_available   = false;

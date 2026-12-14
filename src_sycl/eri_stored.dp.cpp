@@ -799,7 +799,7 @@ void mp2_from_moeri_kernel(
 //    double block_sum = block_reduce_sum(contrib);
     double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
     if (item_ct1.get_local_id() == 0) {
-        atomic_add(E_out, block_sum);
+        gpu::atomic_add(E_out, block_sum);
     }
 }
 
@@ -972,7 +972,7 @@ void mp2_naive_kernel(
 //    double block_sum = block_reduce_sum(contrib);
     double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
     if (item_ct1.get_local_id() == 0) {
-        atomic_add(E_out, block_sum);
+        gpu::atomic_add(E_out, block_sum);
     }
 }
 
@@ -1089,7 +1089,7 @@ void mp2_moeri_kernel(
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -1198,7 +1198,7 @@ SYCL_EXTERNAL void hash_coo_to_ovov_kernel(sycl::nd_item<1> item,
                     double fac2 = fac1 * ClJ;
                     for (int b = 0; b < nvir; b++) {
                         double CsB = g_C[s * nao + (b + nocc)];
-                        atomic_add(&g_ovov[((size_t)i * nvir + a) * nocc * nvir + j * nvir + b],
+                        gpu::atomic_add(&g_ovov[((size_t)i * nvir + a) * nocc * nvir + j * nvir + b],
                                   fac2 * CsB);
                     }
                 }
@@ -1264,7 +1264,7 @@ SYCL_EXTERNAL void hash_coo_to_mo_eri_kernel(sycl::nd_item<1> item,
                     double fac2 = fac1 * ClR;
                     for (int ss = 0; ss < nao; ss++) {
                         double CsS = g_C[s * nao + ss];
-                        atomic_add(&g_mo_eri[((size_t)p * nao + q) * nao2 + r * nao + ss],
+                        gpu::atomic_add(&g_mo_eri[((size_t)p * nao + q) * nao2 + r * nao + ss],
                                   fac2 * CsS);
                     }
                 }
@@ -2961,7 +2961,7 @@ void mp3_naive_4h2p_kernel(sycl::nd_item<1> item_ct1,
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -3006,7 +3006,7 @@ void mp3_naive_2h4p_kernel(sycl::nd_item<1> item_ct1,
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -3052,7 +3052,7 @@ void mp3_naive_3h3p_kernel(sycl::nd_item<1> item_ct1,
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -3302,7 +3302,7 @@ void mp3_moeri_4h2p_kernel(
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -3350,7 +3350,7 @@ void mp3_moeri_2h4p_kernel(
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -3399,7 +3399,7 @@ void mp3_moeri_3h3p_kernel(
 
   double block_sum = sycl::reduce_over_group(item_ct1.get_group(), contrib, sycl::plus<>());
   if (item_ct1.get_local_id() == 0) {
-      atomic_add(E_out, block_sum);
+      gpu::atomic_add(E_out, block_sum);
   }
 }
 
@@ -5420,12 +5420,12 @@ void compute_t_amplitude_max_norm_kernel(
 
         if (gid < total_ia) {
             real_t diff = sycl::fabs(t_ia_new[gid] - t_ia_old[gid]);
-            atomic_max_fp_local(&local_max[0], diff);
+            gpu::atomic_max_fp_local(&local_max[0], diff);
         }
 
         if (gid < total_ijab) {
             real_t diff = sycl::fabs(t_ijab_new[gid] - t_ijab_old[gid]);
-            atomic_max_fp_local(&local_max[0], diff);
+            gpu::atomic_max_fp_local(&local_max[0], diff);
         }
 
         item.barrier(sycl::access::fence_space::local_space);
@@ -5974,7 +5974,7 @@ void compute_t_amplitude_rms_kernel(
         real_t wg_sum = sycl::reduce_over_group(wg, thread_rms, sycl::plus<real_t>());
 
         if (lid == 0)
-            atomic_add(rms, wg_sum);
+            gpu::atomic_add(rms, wg_sum);
 }
 
 
@@ -6185,7 +6185,7 @@ void compute_ccsd_energy_kernel(
 
     // block 0 のスレッドが atomic add
     if(lid == 0)
-        atomic_add(d_ccsd_energy, block_sum);
+        gpu::atomic_add(d_ccsd_energy, block_sum);
 }
 
 
@@ -6689,7 +6689,7 @@ void compute_ccsd_t_energy_kernel(
     real_t block_sum = sycl::reduce_over_group(wg, thread_sum, sycl::plus<real_t>());
     
     if(lid == 0)
-        atomic_add(d_ccsd_t_energy, block_sum);
+        gpu::atomic_add(d_ccsd_t_energy, block_sum);
 
 }
 
@@ -6854,7 +6854,7 @@ void compute_ccsd_t_energy_vir1_kernel(
     real_t block_sum = sycl::reduce_over_group(wg, thread_sum, sycl::plus<real_t>());
 
     if(lid == 0)
-        atomic_add(d_ccsd_t_energy, block_sum);
+        gpu::atomic_add(d_ccsd_t_energy, block_sum);
 }
 
 void compute_ccsd_t_energy_vir2_kernel(
@@ -7007,7 +7007,7 @@ void compute_ccsd_t_energy_vir2_kernel(
     real_t block_sum = sycl::reduce_over_group(wg, thread_sum, sycl::plus<real_t>());
 
     if(lid == 0)
-        atomic_add(d_ccsd_t_energy, block_sum);
+        gpu::atomic_add(d_ccsd_t_energy, block_sum);
 }
 
 void compute_ccsd_t_energy_vir3_kernel(
@@ -7161,7 +7161,7 @@ void compute_ccsd_t_energy_vir3_kernel(
     real_t block_sum = sycl::reduce_over_group(wg, thread_sum, sycl::plus<real_t>());
 
     if(lid == 0)
-        atomic_add(d_ccsd_t_energy, block_sum);
+        gpu::atomic_add(d_ccsd_t_energy, block_sum);
 }
 
 

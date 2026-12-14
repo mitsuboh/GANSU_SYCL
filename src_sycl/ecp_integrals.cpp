@@ -27,7 +27,9 @@
 #include <omp.h>
 
 #ifndef GANSU_CPU_ONLY
-#include <cuda_runtime.h>
+//#include <cuda_runtime.h>
+#include <sycl/sycl.hpp>
+#include "gpu_manager.hpp"
 namespace gansu { namespace gpu { bool gpu_available(); } }
 #endif
 
@@ -436,24 +438,25 @@ void compute_ecp_matrix(
             int max_ecp_prims = 0;
 
             if (use_gpu) {
+                auto& workq = gpu::GPUHandle::syclqueue();
                 // Upload angular grid
                 std::vector<AngPtGPU> ang_gpu(off_n_ang);
                 for (int i = 0; i < off_n_ang; i++)
                     ang_gpu[i] = {off_ang[i].x, off_ang[i].y, off_ang[i].z, off_ang[i].w};
-                cudaMalloc(&d_ang_grid, off_n_ang * sizeof(AngPtGPU));
-                cudaMemcpy(d_ang_grid, ang_gpu.data(), off_n_ang * sizeof(AngPtGPU), cudaMemcpyHostToDevice);
+                d_ang_grid = sycl::malloc_device<AngPtGPU>(off_n_ang, workq);
+                workq.memcpy(d_ang_grid, ang_gpu.data(), off_n_ang * sizeof(AngPtGPU));
 
                 // Upload radial grid
-                cudaMalloc(&d_rad_nodes, off_n_rad * sizeof(double));
-                cudaMalloc(&d_rad_weights, off_n_rad * sizeof(double));
-                cudaMemcpy(d_rad_nodes, off_rn.data(), off_n_rad * sizeof(double), cudaMemcpyHostToDevice);
-                cudaMemcpy(d_rad_weights, off_rw.data(), off_n_rad * sizeof(double), cudaMemcpyHostToDevice);
+                d_rad_nodes = sycl::malloc_device<double>(off_n_rad, workq);
+                d_rad_weights = sycl::malloc_device<double>(off_n_rad, workq);
+                workq.memcpy(d_rad_nodes, off_rn.data(), off_n_rad * sizeof(double));
+                workq.memcpy(d_rad_weights, off_rw.data(), off_n_rad * sizeof(double));
 
                 // Find max ECP primitives across all components
                 for (size_t il = 0; il < ecp.num_semilocal(); il++)
                     if ((int)ecp.get_semilocal()[il].primitives.size() > max_ecp_prims)
                         max_ecp_prims = (int)ecp.get_semilocal()[il].primitives.size();
-                cudaMalloc(&d_output_prim_val, max_ecp_prims * sizeof(double));
+                d_output_prim_val = sycl::malloc_device<double>(max_ecp_prims, workq);
             }
 #else
             bool use_gpu = false;
@@ -614,6 +617,7 @@ void compute_ecp_matrix(
 
 #ifndef GANSU_CPU_ONLY
                             if (use_gpu) {
+                                auto& workq = gpu::GPUHandle::syclqueue();
                                 // Prepare ECP primitive data for GPU
                                 std::vector<double> ecp_exp_v(n_prims), ecp_coef_v(n_prims);
                                 std::vector<int> ecp_pow_v(n_prims);
@@ -623,26 +627,26 @@ void compute_ecp_matrix(
                                     ecp_pow_v[k] = sl_comp.primitives[k].power;
                                 }
                                 double *d_ecp_exp, *d_ecp_coef; int *d_ecp_pow;
-                                cudaMalloc(&d_ecp_exp, n_prims*sizeof(double));
-                                cudaMalloc(&d_ecp_coef, n_prims*sizeof(double));
-                                cudaMalloc(&d_ecp_pow, n_prims*sizeof(int));
-                                cudaMemcpy(d_ecp_exp, ecp_exp_v.data(), n_prims*sizeof(double), cudaMemcpyHostToDevice);
-                                cudaMemcpy(d_ecp_coef, ecp_coef_v.data(), n_prims*sizeof(double), cudaMemcpyHostToDevice);
-                                cudaMemcpy(d_ecp_pow, ecp_pow_v.data(), n_prims*sizeof(int), cudaMemcpyHostToDevice);
+                                d_ecp_exp = sycl::malloc_device<double>(n_prims, workq);
+                                d_ecp_coef = sycl::malloc_device<double>(n_prims, workq);
+                                d_ecp_pow = sycl::malloc_device<int>(n_prims, workq);
+                                workq.memcpy(d_ecp_exp, ecp_exp_v.data(), n_prims*sizeof(double));
+                                workq.memcpy(d_ecp_coef, ecp_coef_v.data(), n_prims*sizeof(double));
+                                workq.memcpy(d_ecp_pow, ecp_pow_v.data(), n_prims*sizeof(int));
 
                                 // Prepare basis primitive data
                                 std::vector<double> exp_a, coef_a, exp_b, coef_b;
                                 for (size_t ip : cs_a.prim_indices) { exp_a.push_back(shells[ip].exponent); coef_a.push_back(shells[ip].coefficient); }
                                 for (size_t jp : cs_b.prim_indices) { exp_b.push_back(shells[jp].exponent); coef_b.push_back(shells[jp].coefficient); }
                                 double *d_exp_a, *d_coef_a, *d_exp_b, *d_coef_b;
-                                cudaMalloc(&d_exp_a, exp_a.size()*sizeof(double));
-                                cudaMalloc(&d_coef_a, coef_a.size()*sizeof(double));
-                                cudaMalloc(&d_exp_b, exp_b.size()*sizeof(double));
-                                cudaMalloc(&d_coef_b, coef_b.size()*sizeof(double));
-                                cudaMemcpy(d_exp_a, exp_a.data(), exp_a.size()*sizeof(double), cudaMemcpyHostToDevice);
-                                cudaMemcpy(d_coef_a, coef_a.data(), coef_a.size()*sizeof(double), cudaMemcpyHostToDevice);
-                                cudaMemcpy(d_exp_b, exp_b.data(), exp_b.size()*sizeof(double), cudaMemcpyHostToDevice);
-                                cudaMemcpy(d_coef_b, coef_b.data(), coef_b.size()*sizeof(double), cudaMemcpyHostToDevice);
+                                d_exp_a = sycl::malloc_device<double>(exp_a.size(), workq);
+                                d_coef_a = sycl::malloc_device<double>(coef_a.size(), workq);
+                                d_exp_b = sycl::malloc_device<double>(exp_b.size(), workq);
+                                d_coef_b = sycl::malloc_device<double>(coef_b.size(), workq);
+                                workq.memcpy(d_exp_a, exp_a.data(), exp_a.size()*sizeof(double));
+                                workq.memcpy(d_coef_a, coef_a.data(), coef_a.size()*sizeof(double));
+                                workq.memcpy(d_exp_b, exp_b.data(), exp_b.size()*sizeof(double));
+                                workq.memcpy(d_coef_b, coef_b.data(), coef_b.size()*sizeof(double));
 
                                 for (int pair = 0; pair < n_pairs; pair++) {
                                     int ca = pair / nB, cb = pair % nB;
@@ -659,10 +663,10 @@ void compute_ecp_matrix(
                                         d_rad_nodes, d_rad_weights, off_n_rad, R_max, l_proj,
                                         d_output_prim_val);
 
-                                    cudaMemcpy(&results[pair*n_prims], d_output_prim_val, n_prims*sizeof(double), cudaMemcpyDeviceToHost);
+                                    workq.memcpy(&results[pair*n_prims], d_output_prim_val, n_prims*sizeof(double)).wait();
                                 }
-                                cudaFree(d_ecp_exp); cudaFree(d_ecp_coef); cudaFree(d_ecp_pow);
-                                cudaFree(d_exp_a); cudaFree(d_coef_a); cudaFree(d_exp_b); cudaFree(d_coef_b);
+                                sycl::free(d_ecp_exp, workq); sycl::free(d_ecp_coef, workq); sycl::free(d_ecp_pow, workq);
+                                sycl::free(d_exp_a, workq); sycl::free(d_coef_a, workq); sycl::free(d_exp_b, workq); sycl::free(d_coef_b, workq);
                             } else
 #endif
                             {
@@ -744,15 +748,75 @@ void compute_ecp_matrix(
 
 #ifndef GANSU_CPU_ONLY
             if (use_gpu) {
-                cudaFree(d_ang_grid);
-                cudaFree(d_rad_nodes);
-                cudaFree(d_rad_weights);
-                cudaFree(d_output_prim_val);
+                auto& workq = gpu::GPUHandle::syclqueue();
+                sycl::free(d_ang_grid, workq);
+                sycl::free(d_rad_nodes, workq);
+                sycl::free(d_rad_weights, workq);
+                sycl::free(d_output_prim_val, workq);
             }
 #endif
         }
 
         std::cout << "  ECP integrals for " << elem << " computed" << std::endl;
+    }
+}
+
+// ============================================================
+//  ECP gradient via finite difference of V_ECP matrix
+//  grad_ecp[3*A + d] = Tr(D * dV_ECP/dR_Ad)
+//  dV_ECP/dR_Ad ≈ (V_ECP(R_A + h*e_d) - V_ECP(R_A - h*e_d)) / (2h)
+// ============================================================
+void compute_ecp_gradient(
+    const PrimitiveShell* shells, int num_primitives,
+    const double* cgto_norms,
+    int num_basis,
+    const Atom* atoms, int num_atoms,
+    const std::unordered_map<std::string, ElementECP>& ecp_data,
+    const double* density_matrix,
+    double* grad_ecp)
+{
+    const double h = 1e-5; // finite difference step (bohr)
+    const size_t mat_size = (size_t)num_basis * num_basis;
+
+    // For each atom and each direction (x,y,z)
+    for (int iatom = 0; iatom < num_atoms; iatom++) {
+        for (int dir = 0; dir < 3; dir++) {
+            // Create displaced atom AND shell arrays
+            std::vector<Atom> atoms_plus(atoms, atoms + num_atoms);
+            std::vector<Atom> atoms_minus(atoms, atoms + num_atoms);
+            std::vector<PrimitiveShell> shells_plus(shells, shells + num_primitives);
+            std::vector<PrimitiveShell> shells_minus(shells, shells + num_primitives);
+
+            // Displace atom coordinates
+            if (dir == 0) { atoms_plus[iatom].coordinate.x += h; atoms_minus[iatom].coordinate.x -= h; }
+            if (dir == 1) { atoms_plus[iatom].coordinate.y += h; atoms_minus[iatom].coordinate.y -= h; }
+            if (dir == 2) { atoms_plus[iatom].coordinate.z += h; atoms_minus[iatom].coordinate.z -= h; }
+
+            // Also displace shell coordinates for shells on this atom
+            for (int ip = 0; ip < num_primitives; ip++) {
+                if (shells[ip].atom_index == iatom) {
+                    if (dir == 0) { shells_plus[ip].coordinate.x += h; shells_minus[ip].coordinate.x -= h; }
+                    if (dir == 1) { shells_plus[ip].coordinate.y += h; shells_minus[ip].coordinate.y -= h; }
+                    if (dir == 2) { shells_plus[ip].coordinate.z += h; shells_minus[ip].coordinate.z -= h; }
+                }
+            }
+
+            // Compute V_ECP at displaced geometries
+            std::vector<double> V_plus(mat_size, 0.0), V_minus(mat_size, 0.0);
+
+            compute_ecp_matrix(shells_plus.data(), num_primitives, cgto_norms, num_basis,
+                               atoms_plus.data(), num_atoms, ecp_data, V_plus.data());
+            compute_ecp_matrix(shells_minus.data(), num_primitives, cgto_norms, num_basis,
+                               atoms_minus.data(), num_atoms, ecp_data, V_minus.data());
+
+            // dV/dR = (V+ - V-) / 2h, then contract with density: Tr(D * dV/dR)
+            double grad_val = 0.0;
+            for (size_t ij = 0; ij < mat_size; ij++) {
+                grad_val += density_matrix[ij] * (V_plus[ij] - V_minus[ij]) / (2.0 * h);
+            }
+
+            grad_ecp[3 * iatom + dir] += grad_val;
+        }
     }
 }
 

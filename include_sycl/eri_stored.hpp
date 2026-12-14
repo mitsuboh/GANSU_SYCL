@@ -1,8 +1,8 @@
 #pragma once
 #include <sycl/sycl.hpp>
-//#include <dpct/dpct.hpp>
-#include "eri.hpp"
 #include <cassert>
+#include "eri.hpp"
+#include "gpu_atomic.hpp"
 
 namespace gansu {
 /*
@@ -49,71 +49,6 @@ inline void require_fp64(const sycl::queue& q)
     }
 }
 */
-
-template <typename T>
-//[[nodiscard]] inline T atomic_add(T* addr, T value) noexcept
-inline T atomic_add(T* addr, T value) noexcept
-{
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::device,
-        sycl::access::address_space::global_space>
-        atom(*addr);
-
-    return atom.fetch_add(value);
-}
-
-template <typename T>
-inline T atomic_max(T* addr, T value) noexcept
-{
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::device,
-        sycl::access::address_space::global_space>
-        atom(*addr);
-
-    return atom.fetch_max(value);
-}
-
-template <typename T>
-inline T atomic_add_local(T* addr, T value) noexcept {
-    sycl::atomic_ref<T,
-                     sycl::memory_order::relaxed,
-                     sycl::memory_scope::work_group,
-                     sycl::access::address_space::local_space> atom(*addr);
-    return atom.fetch_add(value);
-}
-
-template <typename T>
-inline void atomic_max_fp_local(T* addr, T value) {
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::work_group,
-        sycl::access::address_space::local_space
-    > atom(*addr);
-
-    T old = atom.load();
-    while (old < value &&
-           !atom.compare_exchange_strong(old, value)) {}
-}
-
-template <typename T>
-inline void atomic_max_fp_global(T* addr, T value) {
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::device,
-        sycl::access::address_space::global_space
-    > atom(*addr);
-
-    T old = atom.load();
-    while (old < value &&
-           !atom.compare_exchange_strong(old, value)) {}
-}
-
 
 
 } // namespace gansu

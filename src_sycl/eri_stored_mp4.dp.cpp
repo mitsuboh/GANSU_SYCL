@@ -6,7 +6,7 @@
 #include "eri_stored.hpp"
 #include "device_host_memory.hpp"
 #include "gpu_manager.hpp"
-
+using gansu::gpu::atomic_add;
 namespace gansu {
 
 // tags for launch function

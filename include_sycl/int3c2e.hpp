@@ -29,6 +29,7 @@
  #endif
 
 #include <sycl/sycl.hpp>
+#include "gpu_atomic.hpp"
 #include "int2c2e.hpp"
 #include "boys.hpp"
 #include "types.hpp"
@@ -2927,18 +2928,6 @@ void compute_RI_Direct_Z_kernel(real_t* d_Z, const real_t* d_C, const real_t* d_
 
 	/*----------------------------------------------- int3c2e kernels for Direct-RI-RHF computation -----------------------------------------------*/
 // atomicADD is used in "../src/integral_RI/direct_ri_c/.." so wrapp them.
-template <typename T>
-inline T atomic_add(T* addr, T value) noexcept
-{
-    sycl::atomic_ref<
-        T,
-        sycl::memory_order::relaxed,
-        sycl::memory_scope::device,
-        sycl::access::address_space::global_space>
-        atom(*addr);
-
-    return atom.fetch_add(value);
-}
 
 #define atomicAdd atomic_add
 

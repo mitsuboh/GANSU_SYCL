@@ -459,7 +459,7 @@ void ri_rmp2_kernel_body<energy_kernel1>(sycl::nd_item<1> item, int nocc, int no
             block_sum += sh_tmp[i];
         }
     // device-wide reduction
-        atomic_add(d_energy, block_sum);
+        gpu::atomic_add(d_energy, block_sum);
     }
 
 }
@@ -508,7 +508,7 @@ void ri_rmp2_kernel_body<energy_kernel2>(sycl::nd_item<1> item, int nocc, int no
             block_sum += sh_tmp[i];
         }
     // device-wide reduction
-        atomic_add(d_energy, block_sum);
+        gpu::atomic_add(d_energy, block_sum);
     }
 
 }
@@ -557,7 +557,7 @@ void ri_rmp2_kernel_body<energy_kernel3>(sycl::nd_item<1> item, int nocc, int no
             block_sum += sh_tmp[i];
         }
     // device-wide reduction
-        atomic_add(d_energy, block_sum);
+        gpu::atomic_add(d_energy, block_sum);
     }
 
 }
@@ -602,7 +602,7 @@ void ri_rmp2_kernel_body<energy_kernel4>(sycl::nd_item<1> item, int nocc, int no
             block_sum += sh_tmp[i];
         }
     // device-wide reduction
-        atomic_add(d_energy, block_sum);
+        gpu::atomic_add(d_energy, block_sum);
     }
 }
 
