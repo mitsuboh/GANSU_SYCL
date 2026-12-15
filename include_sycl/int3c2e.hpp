@@ -2743,6 +2743,13 @@ void Rys_int3c2e(sycl::nd_item<1>& item,
 
 inline void launch_3center_kernel(sycl::nd_item<1>& item_ct1, int a, int b, int c, real_t* args, const PrimitiveShell* shell1, const PrimitiveShell* shell2, const real_t* param1, const real_t* param2, ShellTypeInfo info1, ShellTypeInfo info2, ShellTypeInfo info3, int64_t var1, int var2, const size_t2* dp_ind, const double* g_u, const double* g_a, const double s_s_th,
 int var3, const double* param3) {
+    // Fallback to Rys quadrature for shell types beyond specialized kernels
+    if (a >= N_ORBITAL_TYPE_BASIS || b >= N_ORBITAL_TYPE_BASIS || c >= N_ORBITAL_TYPE_AUX) {
+        Rys_int3c2e(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
+        dp_ind, g_u, g_a, s_s_th, var3, param3);
+        return;
+    }
+
 #if !defined(COMPUTE_D_BASIS)
     if (a >= 2 || b >= 2) {
         // printf("Caution: calling generic int3c2e kernel.\n");
@@ -2764,7 +2771,6 @@ int var3, const double* param3) {
     }
 #endif
 
-    if (a < N_ORBITAL_TYPE_BASIS && b < N_ORBITAL_TYPE_BASIS && c < N_ORBITAL_TYPE_AUX) {
         int idx = calcIdx_triangular(a, b, N_ORBITAL_TYPE_BASIS) * N_ORBITAL_TYPE_AUX + c;
         switch (idx) {
             case 0: calc_sss_gpu(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
@@ -2832,7 +2838,6 @@ int var3, const double* param3) {
         }
 //    } else {
 //        throw std::runtime_error("Invalid call for 3center eri.\n");
-    }
 }
 
   

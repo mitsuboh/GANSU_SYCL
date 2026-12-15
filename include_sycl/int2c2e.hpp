@@ -1328,14 +1328,18 @@ inline void launch_2center_kernel(const sycl::nd_item<1>& item_ct1, int a, int b
 {
     constexpr int N = N_ORBITAL_TYPE_AUX;
 
-    if (a < N && b < N) {
+    // Fallback to Rys quadrature for shell types beyond specialized kernels
+    if (a >= N || b >= N) {
+        Rys_int2c2e(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
+        return;
+    }
 #if !defined(COMPUTE_G_AUX)
-        if (a >= 4 || b >= 4) {
-            // printf("Caution: calling generic int2c2e kernel.\n");
-//            MD_int2c2e_1T1SP(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
-            Rys_int2c2e(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
-            return;
-        }
+    if (a >= 4 || b >= 4) {
+        // printf("Caution: calling generic int2c2e kernel.\n");
+//        MD_int2c2e_1T1SP(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
+        Rys_int2c2e(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
+        return;
+     }
 #endif
 
         int index = a * N - (a * (a - 1)) / 2 + (b - a);  // 上三角インデックス
@@ -1376,7 +1380,6 @@ inline void launch_2center_kernel(const sycl::nd_item<1>& item_ct1, int a, int b
         }
 //    } else {
 //        throw std::runtime_error("Invalid call for 2center eri.");
-    }
 }
 } // namespace gansu::gpu
  

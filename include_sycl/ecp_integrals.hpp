@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <sycl/sycl.hpp>
 #include "ecp.hpp"
 #include "types.hpp"
 #include <unordered_map>
@@ -50,7 +51,7 @@ void compute_ecp_gradient(
 struct AngPtGPU { double x, y, z, w; };
 
 #ifndef GANSU_CPU_ONLY
-void launch_ecp_type2_offcenter_gpu(
+void launch_ecp_type2_offcenter_gpu(sycl::queue &workq,
     const AngPtGPU* d_ang_grid, int n_ang,
     const double* d_prim_exp_a, const double* d_prim_coef_a, int n_prim_a,
     int la, int ma_c, int na_c, double dAx, double dAy, double dAz,

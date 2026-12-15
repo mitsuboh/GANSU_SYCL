@@ -653,7 +653,7 @@ void compute_ecp_matrix(
                                     int mu = cs_a.basis_start + ca, nu = cs_b.basis_start + cb;
                                     if (si == sj && nu < mu) continue;
 
-                                    launch_ecp_type2_offcenter_gpu(
+                                    launch_ecp_type2_offcenter_gpu(workq,
                                         d_ang_grid, off_n_ang,
                                         d_exp_a, d_coef_a, (int)exp_a.size(),
                                         comps_a[ca][0], comps_a[ca][1], comps_a[ca][2], dAx, dAy, dAz,
