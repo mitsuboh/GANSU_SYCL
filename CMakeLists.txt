@@ -143,8 +143,8 @@ set(SOURCES
     src_sycl/utils.cpp
     src_sycl/ecp_integrals.cpp
     src_sycl/ecp_integrals_gpu.dp.cpp
-#    src/sos_laplace_adc2_operator.cu
-#    src/ri_adc2_schur_operator.cu
+    src_sycl/sos_laplace_adc2_operator.dp.cpp
+    src_sycl/ri_adc2_schur_operator.dp.cpp
 #    src/ri_adc2_schur_distributed_operator.cu
 #    src/sos_laplace_adc2_distributed_operator.cu
 #    src/multi_gpu_manager.cu

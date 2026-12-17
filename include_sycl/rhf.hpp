@@ -960,6 +960,7 @@ protected:
 class ERI_RI_RHF : public ERI_RI {
 public:
     ERI_RI_RHF(RHF& rhf, const Molecular& auxiliary_molecular): ERI_RI(rhf, auxiliary_molecular), rhf_(rhf) {} ///< Constructor
+    ERI_RI_RHF(RHF& rhf, const Molecular& auxiliary_molecular, LightweightTag t): ERI_RI(rhf, auxiliary_molecular, t), rhf_(rhf) {} ///< Lightweight constructor
     ERI_RI_RHF(const ERI_RI_RHF&) = delete; ///< copy constructor is deleted
     ~ERI_RI_RHF() = default; ///< destructor
 
@@ -971,7 +972,9 @@ public:
     real_t compute_mp3_energy() override;
 
 private:
-    real_t* build_B_ia();  // Helper: build B_ia^P on device
+    real_t* build_B_ia();  // Helper: build B_ia^P on device [ov x naux]
+    real_t* build_B_ab();  // Helper: build B_ab^P on device [vv x naux]
+    real_t* build_B_ij();  // Helper: build B_ij^P on device [oo x naux]
     real_t compute_mp4_energy() override;
     real_t compute_cc2_energy() override;
     real_t compute_ccsd_energy() override;
@@ -979,6 +982,8 @@ private:
     real_t compute_fci_energy() override;
     void compute_cis(int n_states) override;
     void compute_adc2(int n_states) override;
+    void compute_sos_adc2(int n_states) override;
+    void compute_sos_laplace_adc2(int n_states) override;
     void compute_adc2x(int n_states) override;
     void compute_eom_mp2(int n_states) override;
     void compute_eom_cc2(int n_states) override;
@@ -1043,6 +1048,153 @@ protected:
     RHF& rhf_; ///< RHF
 };
 
+#ifdef GANSU_MULTI_GPU
+/**
+ * @brief Distributed RI-HF across multiple GPUs (aux-axis partition).
+ *
+ * Builds full B on GPU 0 (existing precomputation), scatters P-local slices
+ * to all GPUs, then computes J/K with local DGEMM + NCCL AllReduce.
+ */
+class ERI_RI_Distributed_RHF : public ERI_RI_RHF {
+public:
+    ERI_RI_Distributed_RHF(RHF& rhf, const Molecular& auxiliary_molecular);
+    ~ERI_RI_Distributed_RHF();
+
+    /// Run parent's precomputation for Schwarz + shell pairs, then distributed B build
+    void precomputation() override;
+
+    /// Build B_local on each GPU via chunked 3c2e + L⁻¹ DGEMM (no full B on any GPU)
+    void distributed_build_B();
+
+    void compute_fock_matrix() override;
+
+    /// Storage mode for B matrix
+    enum class StorageMode {
+        GPU_Resident,    ///< ri: B on GPU (single or distributed)
+        OutOfCore,       ///< ri: B on host, streamed to GPU per iteration
+        OnTheFly,        ///< semi_direct_ri/direct_ri: B rebuilt per iteration (no storage)
+    };
+
+    std::string get_algorithm_name() override {
+        switch (storage_mode_) {
+            case StorageMode::GPU_Resident: return "RI-Distributed";
+            case StorageMode::OutOfCore: return "RI-OutOfCore";
+            case StorageMode::OnTheFly: return "RI-OnTheFly";
+        }
+        return "RI";
+    }
+
+    void set_storage_mode(StorageMode mode) { storage_mode_ = mode; }
+
+    /// Legacy: set_direct_mode maps to OnTheFly
+    void set_direct_mode(bool enable) { if (enable) storage_mode_ = StorageMode::OnTheFly; }
+
+    /// Distributed RI-ADC(2) Schur complement (multi-GPU sigma build)
+    void compute_sos_adc2(int n_states) override;
+
+    /// Distributed SOS-Laplace-ADC(2) (O(N⁴), Laplace-point-parallel)
+    void compute_sos_laplace_adc2(int n_states);
+
+    // --- Distributed MO-transformed B blocks for post-HF ---
+
+    /// Build B_ia^P [ov × naux_local] from AO-basis B_local. Caller must free result.
+    static real_t* build_B_ia_local(const real_t* d_B_ao, int naux_local,
+                                    real_t* d_C, int nbas, int nocc, int nvir);
+
+    /// Build B_ab^P [vv × naux_local] from AO-basis B_local. Caller must free result.
+    static real_t* build_B_ab_local(const real_t* d_B_ao, int naux_local,
+                                    real_t* d_C, int nbas, int nocc, int nvir);
+
+    /// Build B_ij^P [oo × naux_local] from AO-basis B_local. Caller must free result.
+    static real_t* build_B_ij_local(const real_t* d_B_ao, int naux_local,
+                                    real_t* d_C, int nbas, int nocc, int nvir);
+
+    /// Access distributed B data
+    int num_gpus() const { return num_gpus_; }
+    const std::vector<int>& get_naux_local() const { return naux_local_; }
+    const std::vector<real_t*>& get_d_B_local() const { return d_B_local_; }
+
+private:
+    int num_gpus_;
+    std::vector<int> naux_local_;
+    std::vector<size_t> P_start_;
+    std::vector<real_t*> d_B_local_;
+    std::vector<real_t*> d_W_local_;
+    std::vector<real_t*> d_J_local_;
+    std::vector<real_t*> d_K_local_;
+    std::vector<real_t*> d_X_local_;
+    std::vector<real_t*> d_X_packed_local_;
+    bool scattered_ = false;
+    StorageMode storage_mode_ = StorageMode::GPU_Resident;
+
+    /// Aux batches: each aux type split into memory-friendly batches with contiguous basis_index.
+    /// After basis_index sort, each batch has {shell_info (start/count), basis_start, nfunc, angular_momentum}.
+    struct AuxBatch {
+        ShellTypeInfo shell_info;  ///< start_index and count in aux primitive array
+        size_t basis_start;        ///< min basis_index in this batch
+        int nfunc;                 ///< number of basis functions covered
+        int angular_momentum;      ///< shell type (for kernel dispatch)
+    };
+    std::vector<AuxBatch> aux_batches_;  ///< All batches (possibly multiple per aux type)
+
+    /// Cached L⁻¹ on GPU 0 (computed once in precomputation, reused in distributed_build_B)
+    real_t* d_cached_L_inv_ = nullptr;
+
+    /// Per-GPU replicated data (allocated once, reused across iterations in direct_mode_)
+    struct PerGpuData {
+        real_t* d_L_inv = nullptr;
+        PrimitiveShell* d_pshells = nullptr;
+        real_t* d_cgto_norms = nullptr;
+        PrimitiveShell* d_aux_pshells = nullptr;
+        real_t* d_aux_cgto_norms = nullptr;
+        size_t2* d_shell_pairs = nullptr;
+        real_t* d_schwarz = nullptr;
+        real_t* d_aux_schwarz = nullptr;
+        real_t* d_boys = nullptr;
+        real_t* d_chunk = nullptr;       ///< Pre-allocated chunk buffer (max aux type size)
+    };
+    std::vector<PerGpuData> per_gpu_data_;
+    bool per_gpu_data_ready_ = false;
+    int max_nfunc_chunk_ = 0;  ///< Max nfunc across all aux types (for chunk pre-allocation)
+
+    void replicate_data_to_gpus();   ///< One-time replication of shell data + L⁻¹ to all GPUs
+    void free_per_gpu_data();        ///< Free replicated data
+    void allocate_per_device_workspace();
+    void free_per_device_workspace();
+    void compute_aux_type_ranges();  ///< Scan aux shells to determine per-type basis ranges
+
+    /// Chunked Fock build: compute J/K by streaming through aux chunks without storing full B_local.
+    void chunked_fock_build();
+
+    /// Out-of-core B: partitions stored in pinned host memory, streamed to GPU per iteration
+    struct HostPartition {
+        real_t* h_B = nullptr;  ///< Pinned host memory [nrows × nbas²]
+        int P_start;            ///< Global aux row start
+        int nrows;              ///< Number of rows in this partition
+    };
+    std::vector<HostPartition> host_partitions_;
+    bool out_of_core_ready_ = false;
+
+    void build_out_of_core_B();     ///< Build B partitions to host memory (called once)
+    void out_of_core_fock_build();  ///< Stream partitions to GPU and compute J/K
+    void free_host_partitions();
+
+    /// Cached workspace for chunked Fock (allocated once, reused across iterations)
+    struct ChunkedWorkspace {
+        real_t* d_B_row = nullptr;
+        real_t* d_3c_chunk = nullptr;
+        real_t* d_W = nullptr;
+        real_t* d_X = nullptr;
+        real_t* d_Xp = nullptr;
+        real_t* d_D = nullptr;   ///< Replicated density matrix
+        real_t* d_C = nullptr;   ///< Replicated coefficient matrix
+    };
+    std::vector<ChunkedWorkspace> chunked_ws_;
+    int chunked_N_rows_ = 0;  ///< Cached row partition size
+    void allocate_chunked_workspace();
+    void free_chunked_workspace();
+};
+#endif
 
 /**
  * @brief ERI_Direct_RHF class for the direct computation of the ERIs of the restricted HF method
@@ -1400,6 +1552,22 @@ public:
 protected:
     RHF& rhf_;
 };
+
+#ifdef GANSU_MULTI_GPU
+/// Distributed Semi-Direct RI: per-iteration 3c2e on GPU 0 → L⁻¹ DGEMM → B_local scatter
+/// → distributed J/K AllReduce. B is rebuilt each iteration (no persistent storage).
+class ERI_RI_SemiDirect_Distributed_RHF : public ERI_RI_SemiDirect_RHF {
+public:
+    ERI_RI_SemiDirect_Distributed_RHF(RHF& rhf, const Molecular& auxiliary_molecular);
+    ~ERI_RI_SemiDirect_Distributed_RHF();
+    void compute_fock_matrix() override;
+    std::string get_algorithm_name() override { return "Semi-Direct-RI-Distributed"; }
+private:
+    int num_gpus_;
+    std::vector<int> naux_local_;
+    std::vector<size_t> P_start_;
+};
+#endif
 
 /// Hash RI: stores 3-center ERIs in a Hash table (like Hash ERI for 4-center).
 /// Each SCF iteration: Hash 3c → dense B → J/K via BLAS.

@@ -27,6 +27,11 @@
 #include "device_host_memory.hpp"
 #include "int3c2e.hpp"
 #include "laplace_quadrature.hpp"
+#include "ri_adc2_schur_operator.hpp"
+#include "adc2_operator.hpp"
+#include "davidson_solver.hpp"
+#include "oscillator_strength.hpp"
+#include "profiler.hpp"
 #include <oneapi/mkl.hpp>
 #include <oneapi/mkl/lapack.hpp>
 
@@ -1168,6 +1173,237 @@ real_t* ERI_RI_RHF::build_B_ia() {
     return d_B_copy;  // now contains B_ia^P [nocc*nvir, naux] col-major
 }
 
+// Helper: build B_ab^P (VV block) on device. Caller must free.
+// Layout: [nvir*nvir × naux] col-major: element B^P_{a,b} at P*vv + a*nvir + b
+real_t* ERI_RI_RHF::build_B_ab() {
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const int naux = num_auxiliary_basis_;
+    const int nbas = num_basis_;
+    const size_t vv = (size_t)nvir * nvir;
+
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+
+//    cublasHandle_t handle = gpu::GPUHandle::cublas();
+    const double alpha = 1.0, beta = 0.0;
+
+    // Copy AO-basis B
+    const size_t B_ao_size = (size_t)naux * nbas * nbas;
+    real_t* d_B_ao = nullptr;
+    d_B_ao = tracked_syclMalloc<real_t>(B_ao_size, workq);
+    workq.memcpy(d_B_ao, intermediate_matrix_B_.device_ptr(), B_ao_size * sizeof(real_t));
+
+    // Step 1: ν→a (same as nu2a_dgemm)
+    // B^P_{μ,a} = Σ_ν C_{ν,nocc+a} × B^P_{μ,ν}
+    // Layout: [nvir × naux*nbas] col-major
+    real_t* d_B_mu_a = nullptr;
+    d_B_mu_a = tracked_syclMalloc<real_t>((size_t)nbas * nvir * naux, workq);
+    workq.memset(d_B_mu_a, 0, (size_t)nbas * nvir * naux * sizeof(real_t)).wait();
+
+    oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+            nvir, naux * nbas, nbas,
+            alpha, d_C + nocc, nbas,
+            d_B_ao, nbas,
+            beta, d_B_mu_a, nvir);
+//    cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+//                nvir, naux * nbas, nbas,
+//                &alpha, &d_C[nocc], nbas,
+//                d_B_ao, nbas,
+//                &beta, d_B_mu_a, nvir);
+    tracked_syclFree(d_B_ao);
+
+    // Step 2: Transpose [nvir × naux*nbas] → [naux*nbas × nvir]
+    real_t* d_B_transposed = nullptr;
+    d_B_transposed = tracked_syclMalloc<real_t>((size_t)nbas * nvir * naux, workq);
+    {
+        int row = naux * nbas, col = nvir;
+
+        transpose_matrix(workq,
+                d_B_transposed, d_B_mu_a,
+                col, row,
+                col, row
+        ).wait();
+    }
+
+//        cublasDgeam(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    row, col,
+//                    &alpha, d_B_mu_a, col,
+//                    &beta, nullptr, (row >= col) ? row : col,
+//                    d_B_transposed, row);
+
+    // Step 3: μ→b (virtual): B^P_{b,a} = Σ_μ C_{μ,nocc+b} × B^P_{μ,a}
+    // DGEMM: [nvir × nbas] × [nbas × naux*nvir] → [nvir × naux*nvir]
+    workq.memset(d_B_mu_a, 0, (size_t)nbas * nbas * naux * sizeof(real_t)).wait();
+
+    oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+            nvir, naux * nvir, nbas,
+            alpha, d_C + nocc, nbas,
+            d_B_transposed, nbas,
+            beta, d_B_mu_a, nvir);
+//    cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+//                nvir, naux * nvir, nbas,
+//                &alpha, &d_C[nocc], nbas,
+//                d_B_transposed, nbas,
+//                &beta, d_B_mu_a, nvir);
+
+    // Step 4: Transpose [nvir × naux*nvir] → [naux*nvir × nvir]
+    // Then reinterpret as [vv × naux] col-major: B^P_{b,a} at P*vv + b*nvir + a
+    // Wait — the DGEMM output is [nvir_b × naux*nvir_a] col-major.
+    // Element: d_B_mu_a[b + (P + a*naux)*nvir] = B^P_{b,a}... actually:
+    // batch = P + a*naux? Let me check: ldb=nbas for the input, output has ldc=nvir.
+    // d_B_mu_a[b + batch*nvir] where batch = P*nvir/... hmm.
+    // Actually the DGEMM n=naux*nvir means the result has columns indexed by
+    // (batch) = 0..naux*nvir-1, but the mapping of batch→(P,a) depends on the input layout.
+    //
+    // Input B (d_B_transposed): element B[μ, P+a*naux] = B^P_{μ,a}  (from step 2 transpose)
+    // Wait, need to re-derive. After step 2 transpose:
+    // d_B_transposed[(P*nbas+μ) + a*(naux*nbas)] = B^P_{μ,a}
+    // In DGEMM with ldb=nbas: B[μ, batch] = d_B_transposed[μ + batch*nbas]
+    //   batch*nbas = P*nbas + a*naux*nbas → batch = P + a*naux
+    //   So n = naux*nvir with batch = a*naux + P
+    //
+    // DGEMM output: d_B_mu_a[b + batch*nvir] = Σ_μ C_{μ,b}^vir × B^P_{μ,a}
+    //   = B^P_{b,a} where batch = a*naux + P
+    //   d_B_mu_a[b + (a*naux + P)*nvir] = B^P_{b,a}
+    //
+    // We want: result[P*vv + b*nvir + a]
+    // Current: result[b + a*naux*nvir + P*nvir]
+    // These differ. Need a final transpose/reshape.
+    //
+    // Alternative: transpose to get [naux*nvir × nvir] and reinterpret.
+
+    {
+        int row = naux * nvir, col = nvir;
+
+        transpose_matrix( workq,
+                d_B_transposed, d_B_mu_a,
+                row, col,
+                row, col
+        ).wait();
+
+//        cublasDgeam(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    col, row,
+//                    &alpha, d_B_mu_a, row,
+//                    &beta, nullptr, (row >= col) ? row : col,
+//                    d_B_transposed, col);
+    }
+    // After transpose: d_B_transposed[a + (P*nvir+b)*nvir]... hmm.
+    // cublasDgeam(T, _, col=nvir, row=naux*nvir): output [col × row] = [nvir × naux*nvir]
+    // input A^T: A is [nvir × naux*nvir] (the d_B_mu_a), so A^T is [naux*nvir × nvir].
+    // The call transposes to [col × row] = [nvir × naux*nvir]:
+    // d_B_transposed[a + (P*nvir+b)*nvir]?? No:
+    // geam output C[i,j] = A^T[i,j] = A[j,i]
+    // With m=col=nvir, n=row=naux*nvir:
+    // C[i, j] = A[j, i], C is [nvir × naux*nvir] with ldc=nvir
+    // C[a, P*nvir+b] = A[P*nvir+b, a] = d_B_mu_a[(P*nvir+b) + a*(naux*nvir)]
+    //                = d_B_mu_a[P*nvir + b + a*naux*nvir]
+    // But d_B_mu_a[idx] where idx = b + (a*naux+P)*nvir = b + a*naux*nvir + P*nvir ✓
+    // So C[a, P*nvir+b] = B^P_{b,a}
+    // And d_B_transposed[a + (P*nvir+b)*nvir] = B^P_{b,a}
+    //
+    // We want: d_result[P*vv + b*nvir + a] = B^P_{b,a}
+    // Current: d_B_transposed[a + P*nvir*nvir + b*nvir] = d_B_transposed[P*vv + b*nvir + a] ✓ !!
+
+    tracked_syclFree(d_B_mu_a);
+    return d_B_transposed;  // B_ab^P [vv × naux] col-major: B^P_{a,b} at P*vv + a*nvir + b
+}
+
+// Helper: build B_ij^P (OO block) on device. Caller must free.
+// Layout: [nocc*nocc × naux] col-major: element B^P_{i,j} at P*oo + i*nocc + j
+real_t* ERI_RI_RHF::build_B_ij() {
+    const int nocc = rhf_.get_num_electrons() / 2;
+    const int nvir = rhf_.get_num_basis() - nocc;
+    real_t* d_C = rhf_.get_coefficient_matrix().device_ptr();
+    const int naux = num_auxiliary_basis_;
+    const int nbas = num_basis_;
+    const size_t oo = (size_t)nocc * nocc;
+
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+
+//    cublasHandle_t handle = gpu::GPUHandle::cublas();
+    const double alpha = 1.0, beta = 0.0;
+
+    // Copy AO-basis B
+    const size_t B_ao_size = (size_t)naux * nbas * nbas;
+    real_t* d_B_ao = nullptr;
+    d_B_ao = tracked_syclMalloc<real_t>(B_ao_size, workq);
+    workq.memcpy(d_B_ao, intermediate_matrix_B_.device_ptr(), B_ao_size * sizeof(real_t)).wait();
+
+    // Step 1: ν→j (occupied): B^P_{μ,j} = Σ_ν C_{ν,j} × B^P_{μ,ν}
+    // Like nu2a but with C_occ (m=nocc, no offset)
+    real_t* d_B_mu_j = nullptr;
+    d_B_mu_j = tracked_syclMalloc<real_t>((size_t)nbas * nocc * naux, workq);
+    workq.memset(d_B_mu_j, 0, (size_t)nbas * nocc * naux * sizeof(real_t)).wait();
+
+    oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+                nocc, naux * nbas, nbas,
+                alpha, d_C, nbas,      // C_occ: no offset
+                d_B_ao, nbas,
+                beta, d_B_mu_j, nocc);
+//    cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+//                nocc, naux * nbas, nbas,
+//                &alpha, d_C, nbas,      // C_occ: no offset
+//                d_B_ao, nbas,
+//                &beta, d_B_mu_j, nocc);
+    tracked_syclFree(d_B_ao);
+
+    // Step 2: Transpose [nocc × naux*nbas] → [naux*nbas × nocc]
+    real_t* d_B_transposed = nullptr;
+    d_B_transposed = tracked_syclMalloc<real_t>((size_t)nbas * nocc * naux, workq);
+    {
+        int row = naux * nbas, col = nocc;
+
+        transpose_matrix(workq,
+                d_B_transposed, d_B_mu_j,
+                col, row,
+                col, row
+        ).wait();
+//        cublasDgeam(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    row, col,
+//                    &alpha, d_B_mu_j, col,
+//                    &beta, nullptr, (row >= col) ? row : col,
+//                    d_B_transposed, row);
+    }
+
+    // Step 3: μ→i (occupied): B^P_{i,j} = Σ_μ C_{μ,i} × B^P_{μ,j}
+    workq.memset(d_B_mu_j, 0, (size_t)nbas * nbas * naux * sizeof(real_t)).wait();
+
+    oneapi::mkl::blas::column_major::gemm(workq,
+            oneapi::mkl::transpose::nontrans, oneapi::mkl::transpose::nontrans,
+            nocc, naux * nocc, nbas,
+            alpha, d_C, nbas,
+            d_B_transposed, nbas,
+            beta, d_B_mu_j, nocc);
+//    cublasDgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+//                nocc, naux * nocc, nbas,
+//                &alpha, d_C, nbas,
+//                d_B_transposed, nbas,
+//                &beta, d_B_mu_j, nocc);
+
+    // Step 4: Transpose [nocc × naux*nocc] → [nocc × naux*nocc] reshaped
+    {
+        int row = naux * nocc, col = nocc;
+        transpose_matrix(workq,
+                d_B_transposed, d_B_mu_j,
+                col, row,
+                col, row
+        ).wait();
+//        cublasDgeam(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+//                    col, row,
+//                    &alpha, d_B_mu_j, row,
+//                    &beta, nullptr, (row >= col) ? row : col,
+//                    d_B_transposed, col);
+    }
+    // d_B_transposed[P*oo + i*nocc + j] = B^P_{i,j}
+
+    tracked_syclFree(d_B_mu_j);
+    return d_B_transposed;  // B_ij^P [oo × naux] col-major
+}
+
 real_t ERI_RI_RHF::compute_lt_sos_mp2_energy() {
     PROFILE_FUNCTION();
     sycl::queue& workq = gpu::GPUHandle::syclqueue();
@@ -1536,6 +1772,161 @@ real_t ERI_RI_Direct_RHF::compute_mp2_energy() {
 
     std::cout << "h_E: " << std::setprecision(12) << energy << std::endl;
     return energy;
+}
+
+// ============================================================
+//  SOS-ADC(2) via Laplace transform + RI
+// ============================================================
+void ERI_RI_RHF::compute_sos_adc2(int n_states) {
+    const int nocc = rhf_.get_num_electrons() / 2 - rhf_.get_num_frozen_core();
+    const int nvir = rhf_.get_num_basis() - rhf_.get_num_electrons() / 2;
+    const int singles_dim = nocc * nvir;
+
+    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+
+    std::cout << "\n---- SOS-ADC(2) Laplace ---- "
+              << "nocc=" << nocc << ", nvir=" << nvir
+              << ", naux=" << num_auxiliary_basis_
+              << ", singles=" << singles_dim
+              << ", nstates=" << n_states << std::endl;
+
+    // build_B_ia() uses full occupied space (no frozen core subtraction).
+    // Assert frozen_core == 0 to avoid dimension mismatch.
+    if (rhf_.get_num_frozen_core() != 0) {
+        std::cerr << "[SOS-ADC(2)] Error: frozen core not yet supported in SOS-Laplace path." << std::endl;
+        return;
+    }
+
+    // Build B_ia^P on device [ov × naux] col-major
+    Timer setup_timer;
+    real_t* d_B_ia = build_B_ia();
+    real_t* d_B_ab = build_B_ab();
+    real_t* d_B_ij = build_B_ij();
+    std::cout << "  B-block build time: " << std::fixed << std::setprecision(3)
+              << setup_timer.elapsed_seconds() << " s" << std::endl;
+
+    // --- Build M11 from RI (no nao⁴ MO-ERI needed) ---
+    Timer m11_timer;
+    real_t* d_M11_from_adc2 = nullptr;
+    d_M11_from_adc2 = tracked_syclMalloc<real_t>((size_t)singles_dim * singles_dim,workq);
+    RIADC2SchurOperator::build_M11_from_RI(
+        d_M11_from_adc2, d_B_ia, d_B_ab, d_B_ij,
+        rhf_.get_orbital_energies().device_ptr(), nocc, nvir, num_auxiliary_basis_);
+    std::cout << "  M11 build time: " << std::fixed << std::setprecision(3)
+              << m11_timer.elapsed_seconds() << " s" << std::endl;
+
+    // ============================================================
+    //  RI-ADC(2) exact Schur + Davidson + omega-iteration
+    // ============================================================
+    std::vector<double> sos_eigenvalues;
+    std::vector<real_t> h_sos_eigenvectors((size_t)n_states * singles_dim, 0.0);
+    {
+        Timer ri_timer;
+        std::cout << "\n  --- RI-ADC(2) Schur Davidson ---" << std::endl;
+
+        RIADC2SchurOperator ri_op(
+            d_B_ia, d_B_ab, d_B_ij, d_M11_from_adc2,
+            rhf_.get_orbital_energies().device_ptr(),
+            nocc, nvir, num_auxiliary_basis_);
+
+        DavidsonConfig dav_config;
+        dav_config.num_eigenvalues = n_states;
+        dav_config.convergence_threshold = 1e-6;
+        dav_config.max_subspace_size = std::min(singles_dim, std::max(30, 4 * n_states));
+        dav_config.max_iterations = 200;
+        dav_config.use_preconditioner = true;
+        dav_config.symmetric = true;
+        dav_config.verbose = 1;
+
+        // Initial Davidson solve (omega=0)
+        ri_op.set_omega(0.0);
+        {
+            DavidsonSolver init_solver(ri_op, dav_config);
+            init_solver.solve();
+            sos_eigenvalues.resize(n_states);
+            const auto& evals = init_solver.get_eigenvalues();
+            for (int k = 0; k < n_states && k < (int)evals.size(); k++)
+                sos_eigenvalues[k] = evals[k];
+        }
+
+        std::cout << "  [RI] Initial (omega=0):";
+        for (int k = 0; k < n_states; k++)
+            std::cout << " " << std::fixed << std::setprecision(6) << sos_eigenvalues[k];
+        std::cout << std::endl;
+
+        // Per-root omega-iteration
+        const double omega_thr = 1e-8;
+        const int max_omega_iter = 15;
+
+        for (int root = 0; root < n_states; root++) {
+            double omega = sos_eigenvalues[root];
+            bool converged = false;
+
+            for (int iter = 0; iter < max_omega_iter; iter++) {
+                ri_op.set_omega(omega);
+
+                DavidsonSolver solver(ri_op, dav_config);
+                solver.solve();
+
+                const auto& evals = solver.get_eigenvalues();
+                double omega_new = (root < (int)evals.size()) ? evals[root] : omega;
+                double delta = std::abs(omega_new - omega);
+
+                std::cout << "  [RI] Root " << root + 1 << " iter " << std::setw(2) << iter + 1
+                          << ": omega=" << std::fixed << std::setprecision(8) << omega_new
+                          << ", d_omega=" << std::scientific << std::setprecision(2) << delta
+                          << std::defaultfloat << std::endl;
+
+                if (delta < omega_thr) {
+                    sos_eigenvalues[root] = omega_new;
+                    solver.copy_eigenvectors_to_host(h_sos_eigenvectors.data());
+                    converged = true;
+                    std::cout << "  [RI] Root " << root + 1 << ": converged in "
+                              << iter + 1 << " iterations" << std::endl;
+                    break;
+                }
+                omega = omega_new;
+                if (iter == max_omega_iter - 1)
+                    solver.copy_eigenvectors_to_host(h_sos_eigenvectors.data());
+            }
+            if (!converged) {
+                sos_eigenvalues[root] = omega;
+                std::cout << "  [RI] Root " << root + 1 << ": NOT converged after "
+                          << max_omega_iter << " iterations" << std::endl;
+            }
+        }
+
+        std::cout << "  [RI] RI-ADC(2) Schur time: " << std::fixed << std::setprecision(3)
+                  << ri_timer.elapsed_seconds() << " s" << std::endl;
+    }
+
+    tracked_syclFree(d_M11_from_adc2);
+
+    // ============================================================
+    //  Store results and compute oscillator strengths
+    // ============================================================
+    rhf_.set_excitation_energies(sos_eigenvalues);
+
+    rhf_.get_coefficient_matrix().toHost();
+    const auto& prim_shells = rhf_.get_primitive_shells();
+    const auto& cgto_norms = rhf_.get_cgto_normalization_factors();
+    const_cast<DeviceHostMemory<PrimitiveShell>&>(prim_shells).toHost();
+    const_cast<DeviceHostMemory<real_t>&>(cgto_norms).toHost();
+
+    auto es_result = compute_excited_state_properties(
+        "RI-ADC(2)",
+        prim_shells.host_ptr(), prim_shells.size(),
+        cgto_norms.host_ptr(),
+        rhf_.get_shell_type_infos(),
+        rhf_.get_coefficient_matrix().host_ptr(),
+        sos_eigenvalues, h_sos_eigenvectors.data(),
+        n_states, rhf_.get_num_basis(), nocc, nvir);
+    rhf_.set_oscillator_strengths(es_result.oscillator_strengths);
+    rhf_.set_excited_state_report(es_result.report);
+
+    tracked_syclFree(d_B_ab);
+    tracked_syclFree(d_B_ij);
+    tracked_syclFree(d_B_ia);
 }
 
 } // namespace gansu
