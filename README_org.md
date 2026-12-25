@@ -10,9 +10,13 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
 ## Features
 * Hartree-Fock Methods: Includes RHF, UHF, and ROHF implementations.
 * Parallel computing: Accelerates almost all operations on the GPU, achieving true speedup through custom implementations from scratch.
+* Multi-GPU support: Distributed RI-HF across multiple GPUs via NCCL, with per-GPU B-matrix construction and AllReduce-based Fock build.
 * CPU backend: Full CPU-only execution via `--cpu` flag (Eigen + OpenMP), supporting all HF methods, post-HF, gradient, Hessian, and geometry optimization.
+* ECP support: Effective Core Potentials for heavy elements (LANL2DZ, cc-pVnZ-PP basis sets).
+* Cartesian & spherical basis: Cartesian Gaussians (6D/10F/15G, default) or pure spherical harmonics (5D/7F/9G, Molden ordering) via `--use_spherical`, reproducing ORCA / PySCF / NWChem spherical-basis references (e.g. cc-pVDZ).
 * Python API: Call GANSU from Python via `import gansu` with automatic basis set resolution.
 * C API: Stable ABI for external bindings (`libgansu.so`).
+* Programmatic properties: retrieve results directly from the C and Python APIs (no output parsing) — total/correlation energies, orbital energies, MO coefficients, density and overlap matrices, CCSD 1-RDM, Mulliken charges and Mayer/Wiberg bond orders, and (computed on demand) the analytic energy gradient (nuclear forces), Hessian, harmonic vibrational frequencies, dipole moment, and excited-state energies with oscillator strengths.
 * Flexible Input Options: Supports standard file formats such as XYZ and Gaussian basis set files.
 * The numerical calculations in this software are performed using 64-bit double precision floating-point arithmetic.
 
@@ -31,19 +35,25 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
       * Hash-RI (RHF) — 3-center ERIs in sparse COO, B matrix built on-demand from COO
       * Direct SCF (RHF)
 * Post-Hartree-Fock methods
-    * Møller-Plesset Perturbation Theory (RMP2, RMP3, RMP4, UMP2, UMP3)
+    * Møller-Plesset Perturbation Theory (RMP2, SCS-MP2, SOS-MP2, LT-MP2, LT-SOS-MP2, RMP3, RMP4, UMP2, UMP3)
     * Coupled Cluster (RCC2, RCCSD, RCCSD(T))
-    * CCSD Lambda equations and 1-RDM (non-relaxed correlation density for DMET)
-    * Full Configuration Interaction (RFCI)
+    * CCSD Lambda equations and 1-RDM (relaxed correlation density)
+    * Density Matrix Embedding Theory with CCSD solver (DMET-CCSD, DMET-CCSD(T)) — fragment-based correlation, semi-canonical CCSD with f_ov support, μ-bisection density consistency, multi-GPU fragment parallelism, automatic X-H bond fragment detection, optional perturbative triples per fragment
+    * Domain-based Local Pair Natural Orbital Coupled Cluster (DLPNO-CCSD, DLPNO-CCSD(T)) — Pipek-Mezey occupied localization, PAO + per-LMO domain, pair natural orbitals with PNO truncation, weak-pair MP2 reduction, multi-GPU per-triple parallelism with batched cuBLAS DGEMM kernels (RHF closed-shell, requires RI)
+    * Full Configuration Interaction (RFCI) — single-GPU, plus a distributed multi-node / multi-GPU solver (MPI + NCCL hybrid; alpha-string row-block sharding with overlapped AllGather/ReduceScatter Davidson sigma builds) enabled with `cmake -DENABLE_MPI=ON` and launched under `mpirun`
     * RI support for all post-HF methods (AO ERI reconstructed from B matrix, nao⁴ intermediate skipped via direct MO ERI construction)
     * Semi-Direct RI and Direct-RI MP2 (B matrix built on-the-fly, no persistent naux×nao² storage)
     * RI CIS with B-matrix based sigma vector (no nmo⁴ MO ERI, O(naux×nmo²) memory)
 * Excited state methods
     * Configuration Interaction Singles (CIS)
-    * Algebraic Diagrammatic Construction (ADC(2), ADC(2)-x)
+    * Algebraic Diagrammatic Construction (ADC(2), SOS-ADC(2), LT-SOS-ADC(2), ADC(2)-x)
+    * Tensor Hypercontraction SOS-ADC(2) (THC-SOS-ADC(2)) — LS-THC factorization on a Becke–Lebedev grid with a memory-light RI-Z path, giving an $\mathcal{O}(N^3)$ sigma build
     * Equation-of-Motion MP2 (EOM-MP2)
     * Equation-of-Motion CC2 (EOM-CC2)
     * Equation-of-Motion CCSD (EOM-CCSD)
+    * Ionization-Potential and Electron-Affinity EOM-CCSD (IP-EOM-CCSD, EA-EOM-CCSD) — (N∓1)-electron states (RHF closed-shell)
+    * Similarity-Transformed EOM-CCSD (STEOM-CCSD) — automatically runs CIS-NTO + IP-EOM-CCSD + EA-EOM-CCSD as prerequisites (RHF closed-shell)
+    * DLPNO-STEOM-CCSD — local STEOM: the DLPNO-CCSD ground state is back-transformed to the canonical basis and fed to canonical CIS-NTO + IP/EA-EOM + STEOM (RHF closed-shell, requires RI)
     * Singlet and triplet excited states (CIS, ADC(2), ADC(2)-x)
     * Oscillator strengths for all singlet excited state methods
     * RI support for all excited state methods
@@ -76,15 +86,23 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
       * McMurchie-Davidson algorithm (s-, p-, d-, f-, and g-orbitals)
       * Head-Gordon-Pople algorithm (s-, p-, and d-orbitals for basis functions, s-, p-, d-, f-, and g-orbitals for auxiliary basis functions)
     * Boys function
+* Basis function representation (`--use_spherical`)
+    * Cartesian Gaussians (6D / 10F / 15G) — default
+    * Pure spherical harmonics (5D / 7F / 9G, Molden m-ordering; d / f / g shells) — integrals computed in Cartesian and transformed to the spherical basis
+    * Reproduces ORCA / PySCF / NWChem spherical-basis energies (e.g. cc-pVDZ benzene RHF matches ORCA to ≤ 1e-9 Ha)
+    * Supported with spherical basis: RHF / UHF / ROHF energy (stored, RI, multi-GPU distributed RI), RI post-HF (MP2 / CCSD / CIS / EOM / ADC(2) / DLPNO / STEOM), THC, all initial guesses (core / gwh / sad / minao for RHF; core / gwh / sad for UHF/ROHF), ECP, analytical gradient and geometry optimization (stored and RI, single- and multi-GPU), analytical Hessian and vibrational frequencies, Molden export, Mulliken / dipole analysis
+    * Cartesian-only (guarded with a clear message under `--use_spherical`): Direct-SCF / Hash ERI, and the (experimental) MP2 gradient
 * Charge analysis
     * Mulliken population analysis (RHF, UHF, ROHF)
 * Bond order analysis
     * Mayer bond order (RHF, UHF, ROHF)
     * Wiberg bond order (RHF, UHF, ROHF)
 * Energy Gradient
-    * Analytical energy gradient (RHF, UHF)
+    * Analytical energy gradient (RHF, UHF) — four-center skeleton path (works with any ERI method)
+    * RI-native analytical gradient (3-center/2-center integral derivatives) — RHF only, single- and multi-GPU (NCCL distributed)
+    * Spherical-basis gradient and geometry optimization (`--use_spherical`) — RHF (four-center and RI-native, single- and multi-GPU) and UHF (four-center)
 * Energy Hessian
-    * Analytical Hessian (RHF) — skeleton (1e/2e/Vnn) + CPHF response
+    * Analytical Hessian (RHF) — skeleton (1e/2e/Vnn) + CPHF response; Cartesian and spherical (`--use_spherical`)
     * Vibrational frequency analysis (harmonic, with translation/rotation projection)
 * Geometry Optimization
     * Quasi-Newton methods: BFGS, DFP, SR1
@@ -99,6 +117,15 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
         * Tested by [MOrbVis](https://yasuaki-ito.github.io/morbvis/), [Avogadro](https://avogadro.cc/), and [Pegamoid](https://github.com/Jellby/Pegamoid)
       ![Orbital renderred by MOrbVis](/doc/images/orbital.png)
       *Resulting molecular orbital of Benzene by MOrbVis*
+    * Export Pipek-Mezey localized occupied orbitals (LMOs) in Molden format (`--export_lmo_molden`, RHF / UHF / ROHF)
+* Effective Core Potentials (ECP)
+    * LANL2DZ, def2 / cc-pVnZ-PP basis sets for heavy elements (ECP definitions embedded in the basis-set file)
+    * GPU-accelerated ECP integral computation
+    * Cartesian and spherical (`--use_spherical`) — energy and gradient
+* Multi-GPU (`--num_gpus`)
+    * Distributed RI-HF with NCCL AllReduce
+    * Per-GPU independent B-matrix construction (chunked 3-center ERI + L⁻¹ DGEMM)
+    * Supports stored RI and Direct-RI modes
 * CPU-only Backend (`--cpu`)
     * All HF methods (RHF, UHF, ROHF) with all ERI storage methods
     * All post-HF methods (MP2, MP3, MP4, CC2, CCSD, CCSD(T), FCI)
@@ -120,11 +147,18 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
 * Excited State Methods
   * Time-Dependent Hartree-Fock (TDHF)
 * Energy Gradient
-  * RI-native gradient (3-center integral derivatives)
-  * Post-HF energy gradient (MP2, CCSD, etc.)
+  * Post-HF energy gradient (MP2, CCSD, DLPNO, etc.) — MP2 gradient (Cartesian) is experimental / unvalidated; spherical MP2 gradient awaits the Cartesian one being validated first
+  * RI-native gradient for UHF (UHF gradient currently uses the four-center path only)
+* DLPNO methods
+  * UHF / ROHF DLPNO (currently RHF closed-shell only)
+  * Non-RI DLPNO (currently requires RI)
+  * DLPNO gradient / dipole / response
 * Energy Hessian
   * Analytical h1ao/s1ao derivatives (currently uses finite differences)
   * UHF Hessian
+* Multi-GPU
+  * UHF/ROHF distributed Fock build
+  * Multi-GPU post-HF methods
 * Density Functional Theory (DFT)
 * GPU implementation
   * Total spin (UHF)
@@ -134,9 +168,57 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
 
 ## Installation
 
-### Prerequisites
+### Quick install via pip (recommended) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/gansu?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/gansu)
 
-#### GPU mode (default)
+```bash
+pip install gansu
+```
+
+That's it — no CUDA toolkit required on the user side, no compilation, no `cmake`. The PyPI wheel ships a thin Python wrapper and declares the CUDA runtime libraries (`nvidia-cublas-cu12`, `nvidia-cusolver-cu12`, `nvidia-nccl-cu12`, etc.) as dependencies, so they are pulled in automatically. The GPU-accelerated shared library `libgansu.so` (multi-arch fatbin covering SM 8.0–12.0, with OpenBLAS/LAPACK statically embedded) is downloaded from the matching [GitHub Release](https://github.com/Yasuaki-Ito/GANSU/releases/latest) on first use and cached under `~/.cache/gansu/<version>/` with SHA-256 verification.
+
+No system BLAS/LAPACK is required — the shared library is fully self-contained (OpenBLAS with LAPACK is linked statically, so the DLPNO divide-and-conquer eigensolver and Eigen's DGEMM work out of the box with no `LD_PRELOAD`). The small Fortran runtime the embedded OpenBLAS needs (`libgfortran`, `libquadmath`) ships inside the wheel and is loaded automatically.
+
+**System requirements:**
+* Linux x86_64 (manylinux_2_28+, i.e. Ubuntu 18.04+, Debian 10+, RHEL 8+ and equivalents)
+* Python 3.10+
+* NVIDIA driver ≥ 525.60.13 (CUDA 12.x runtime compatible)
+* NVIDIA GPU with Compute Capability 8.0+ (Ampere / Ada / Hopper / Blackwell)
+
+**Quick test:**
+```python
+import gansu
+
+gansu.init()
+m = gansu.Molecule("H2O.xyz", basis="sto-3g")
+print(f"RHF energy: {m.run(method='RHF').total_energy:.6f} Ha")
+gansu.finalize()
+```
+
+#### Direct URL install (e.g. for pinning a specific release)
+
+```bash
+pip install https://github.com/Yasuaki-Ito/GANSU/releases/download/v2026.5.9/gansu-2026.5.9-py3-none-manylinux_2_28_x86_64.whl
+```
+
+#### Offline / airgapped install
+
+Download both the wheel and the matching shared library from a release page on a machine that has internet access, then on the target machine:
+
+```bash
+pip install ./gansu-2026.5.9-py3-none-manylinux_2_28_x86_64.whl
+export GANSU_LIB=/path/to/libgansu-2026.5.9-linux-x86_64.so
+python -c "import gansu; gansu.init()"
+```
+
+`GANSU_LIB` short-circuits the auto-download so the loader uses the explicit local copy.
+
+### Build from source
+
+The remaining sections — Prerequisites, Directory Structure, and Build instructions — are for developers and users who want to build GANSU themselves (e.g. to enable extended angular-momentum support, modify the source, or run on a non-`x86_64` Linux platform). Pure users can stop here and skip ahead to [Usage](#usage).
+
+#### Prerequisites
+
+##### GPU mode (default)
 * Hardware
   * NVIDIA GPU with CUDA Compute Capability 8.0, 8.6, 9.0 or later
   * x86_64 / ARM architecture
@@ -147,9 +229,10 @@ GANSU provides both a **C++ CLI** and a **Python API** for flexible usage.
   * cuBLAS 12.9 or later
   * cuSOLVER 11.7 or later
   * [Eigen](https://eigen.tuxfamily.org/) 3.4+ (automatically downloaded via CMake FetchContent)
-  * [OpenBLAS](https://www.openblas.net/) (optional but recommended, `sudo apt install libopenblas-dev` on Ubuntu) — automatically detected by CMake; significantly accelerates CPU-mode computation
+  * [OpenBLAS](https://www.openblas.net/) / LAPACK (optional but recommended, `sudo apt install libopenblas-dev` on Ubuntu) — CMake explicitly finds and links both BLAS (used by Eigen's DGEMM) and LAPACK (the DLPNO divide-and-conquer host eigensolver `dsyevd`); significantly accelerates CPU-mode and DLPNO computation. When LAPACK is absent the DLPNO eigensolver falls back to Eigen. The PyPI wheel embeds OpenBLAS statically (via `-DGANSU_BUNDLE_OPENBLAS=ON`), so end users need nothing on the system side.
+  * [NCCL](https://developer.nvidia.com/nccl) (optional, required for multi-GPU support) — `sudo apt install libnccl-dev` on Ubuntu, or included in CUDA Toolkit
 
-#### CPU-only mode (`--cpu`)
+##### CPU-only mode (`--cpu`)
 When a GPU is available, pass `--cpu` to force CPU execution. All features are supported with OpenMP parallelization.
 No additional dependencies beyond the GPU mode prerequisites are required.
 
@@ -221,6 +304,17 @@ mkdir build
 cd build
 cmake ..
 ```
+
+To enable multi-GPU support (requires NCCL):
+``` bash
+cmake .. -DENABLE_MULTI_GPU=ON
+```
+
+To enable MPI multi-process scale-out (MPI + NCCL hybrid; required for the distributed multi-node / multi-GPU Full-CI solver). Requires the MPI dev headers (e.g. `sudo apt install libopenmpi-dev`) and NCCL:
+``` bash
+cmake .. -DENABLE_MPI=ON
+```
+
 3. Build the software using the generated Makefile:
 ``` bash
 make
@@ -247,6 +341,49 @@ make
 # Geometry optimization
 ./gansu -x ../xyz/optimization/H2_stretched.xyz -g cc-pvdz -r optimize
 
+# RI approximation for large molecules
+./gansu -x ../xyz/large_molecular/fullerene.xyz -g sto-3g --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs
+
+# Multi-GPU RI-HF (auto-detect GPUs)
+./gansu -x ../xyz/large_molecular/fullerene.xyz -g sto-3g --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --num_gpus 4
+
+# DMET-CCSD (auto fragment detection by X-H bonds; benzene → 6 CH fragments)
+./gansu -x ../xyz/Benzene.xyz -g sto-3g --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method dmet --num_gpus 4
+
+# DMET-CCSD(T) (perturbative triples per fragment)
+./gansu -x ../xyz/Benzene.xyz -g sto-3g --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method dmet_ccsd_t --num_gpus 4
+
+# DLPNO-CCSD / DLPNO-CCSD(T) — local correlation, scales to ~100 atoms with RI
+./gansu -x ../xyz/large_molecular/water_hexamer.xyz -g cc-pvdz --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method dlpno_ccsd --dlpno_preset normal
+./gansu -x ../xyz/large_molecular/water_hexamer.xyz -g cc-pvdz --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method dlpno_ccsd_t --dlpno_preset normal
+
+# STEOM-CCSD excited states (auto-runs CIS-NTO + IP-EOM + EA-EOM); RI recommended
+./gansu -x ../xyz/H2O.xyz -g cc-pvdz --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method steom_ccsd --n_excited_states 5
+
+# DLPNO-STEOM-CCSD — local STEOM for larger chromophores (RHF, requires RI)
+./gansu -x ../xyz/Benzene.xyz -g cc-pvdz --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs --post_hf_method dlpno_steom_ccsd --n_excited_states 5
+
+# Full CI — single GPU (exact within the basis; small systems only)
+./gansu -x ../xyz/H2O.xyz -g sto-3g --post_hf_method fci
+
+# Multi-node / multi-GPU Full CI (MPI + NCCL; requires a -DENABLE_MPI=ON build).
+# The launcher pins each rank to one GPU (CUDA_VISIBLE_DEVICES=$LOCAL_RANK); >1 rank
+# uses the distributed solver, -np 1 falls back to the single-GPU path.
+mpirun -np 2 --bind-to none ./script/gansu_mpi.sh \
+       ./gansu -x ../xyz/C2.xyz -g 6-31g --post_hf_method fci
+
+# Spherical-harmonic basis (5D/7F/9G) — match ORCA/PySCF cc-pVDZ references
+./gansu -x ../xyz/Benzene.xyz -g cc-pvdz --use_spherical 1
+
+# Spherical-basis RI gradient / geometry optimization (single- or multi-GPU)
+./gansu -x ../xyz/H2O.xyz -g cc-pvdz --eri_method ri -ag ../auxiliary_basis/cc-pvdz-rifit.gbs -r optimize --use_spherical 1 --num_gpus 4
+
+# Export Pipek-Mezey localized orbitals for visualization (Avogadro/Jmol/VMD)
+./gansu -x ../xyz/Benzene.xyz -g cc-pvdz --export_lmo_molden 1
+
+# CPU-only mode
+./gansu -x ../xyz/H2O.xyz -g sto-3g --cpu
+
 # List available basis sets
 ./gansu --list-basis
 ```
@@ -264,22 +401,6 @@ r = gansu.Molecule("H2O.xyz", basis="cc-pvdz").run(post_hf="ccsd")
 print(f"Energy: {r.total_energy + r.post_hf_energy:.8f} Hartree")
 gansu.finalize()
 ```
-
-#### Web UI (GANSU-UI)
-
-```bash
-# 1. Build C++ (if not already done)
-make
-
-# 2. Build frontend (first time only, requires npm)
-make ui
-
-# 3. Start server
-make serve
-# → Open http://localhost:8000 in browser
-```
-
-The Web UI provides a browser-based interface for running calculations on a remote GPU server. No local GPU required on the client.
 
 #### Documentation
 
@@ -301,7 +422,14 @@ You may obtain a copy of the license in the LICENSE file
 located in the root directory of this source tree or at:
 https://opensource.org/licenses/BSD-3-Clause
 
+## Citation
+The journal article reference describing GANSU is:
+
+* Yasuaki Ito, Satoki Tsuji, Koji Nakano, and Akihiko Kasagi, GANSU: A GPU-Native Quantum Chemistry Framework for Efficient Hartree–Fock and Post-HF Calculations. Eng, vol. 7, no. 5, 205, 2026. ([DOI](https://doi.org/10.3390/eng7050205))
+
 ## Publications
+  1. Satoki Tsuji, Yasuaki Ito, Haruto Fujii, Nobuya Yokogawa, Kanta Suzuki, Koji Nakano, Victor Parque, Akihiko Kasagi, Dynamic Schwarz Screening for GPU-Accelerated Fock Matrix Computation, Concurrency and Computation: Practice and Experience, vol. 38, no. 9, e70583, 2026. ([DOI](https://doi.org/10.1002/cpe.70583))
+  1. Yasuaki Ito, Satoki Tsuji, Koji Nakano, and Akihiko Kasagi, GANSU: A GPU-Native Quantum Chemistry Framework for Efficient Hartree–Fock and Post-HF Calculations. Eng, vol. 7, 205, 2026. ([DOI](https://doi.org/10.3390/eng7050205))
   1. Nobuya Yokogawa, Yasuaki Ito, Satoki Tsuji, Haruto Fujii, Kanta Suzuki, Koji Nakano, Victor Parque, Akihiko Kasagi, GPU-Accelerated One-Electron Integral Computation for Quantum Chemistry, Concurrency and Computation: Practice and Experience, vol. 38, no. 5, e70628, 2026. ([DOI](https://doi.org/10.1002/cpe.70628))
   1. Kanta Suzuki, Yasuaki Ito, Haruto Fujii, Nobuya Yokogawa, Satoki Tsuji, Koji Nakano, Victor Parque, Akihiko Kasagi, Efficient GPU Implementations of Three-Center Two-Electron Repulsion Integrals, Concurrency and Computation: Practice and Experience, vol. 37, no. 25-26, e70328, 2025. ([DOI](https://doi.org/10.1002/cpe.70328))
   1. Satoki Tsuji, Yasuaki Ito, Nobuya Yokogawa, Kanta Suzuki, Koji Nakano, Victor Parque and Akihiko Kasagi, A GPU Implementation of the Second- and Third-Order Møller-Plesset Perturbation Theory, in Proc. of International Symposium on Computing and Networking Workshops, pp. 90-96, Yamagata, Yamagata, November 2025. ([DOI](https://doi.ieeecomputersociety.org/10.1109/CANDARW68385.2025.00023))

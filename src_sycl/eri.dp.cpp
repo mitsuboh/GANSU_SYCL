@@ -260,6 +260,28 @@ ERI_RI::ERI_RI(const HF& hf, const Molecular& auxiliary_molecular):
 
 ERI_RI::~ERI_RI() {
     if (d_eri_reconstructed_) tracked_syclFree(d_eri_reconstructed_);
+    if (d_persistent_shell_pair_indices_) tracked_syclFree(d_persistent_shell_pair_indices_);
+}
+
+ERI_RI::ERI_RI(const HF& hf, const Molecular& auxiliary_molecular, LightweightTag):
+        hf_(hf),
+        num_basis_(hf.get_num_basis()),
+        num_auxiliary_basis_(auxiliary_molecular.get_num_basis()),
+        num_occ_(hf.get_num_electrons() / 2),
+        auxiliary_shell_type_infos_(auxiliary_molecular.get_shell_type_infos()),
+        auxiliary_primitive_shells_(auxiliary_molecular.get_primitive_shells()),
+        auxiliary_cgto_normalization_factors_(auxiliary_molecular.get_cgto_normalization_factors()),
+        intermediate_matrix_B_(1, 1),  // dummy — not used in distributed mode
+        d_J_(1, 1),
+        d_K_(1, 1),
+        d_W_tmp_(1),
+        d_tmp1_(1, 1),
+        d_tmp2_(1, 1),
+        schwarz_upper_bound_factors(hf.get_num_primitive_shell_pairs()),
+        auxiliary_schwarz_upper_bound_factors(auxiliary_molecular.get_primitive_shells().size())
+{
+    auxiliary_primitive_shells_.toDevice();
+    auxiliary_cgto_normalization_factors_.toDevice();
 }
 
 void ERI_RI::reconstruct_ao_eri() {
@@ -590,41 +612,31 @@ real_t* ERI_RI::build_mo_eri(const real_t* d_C, int nmo) const {
     return d_eri_mo;
 }
 
-void ERI_RI::precomputation() {
-    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
-    // compute the intermediate matrix B of the auxiliary basis functions
+void ERI_RI::precompute_schwarz_and_shell_pairs(sycl::queue& q_ct1) {
     const std::vector<ShellTypeInfo>& shell_type_infos = hf_.get_shell_type_infos();
     const DeviceHostMemory<PrimitiveShell>& primitive_shells = hf_.get_primitive_shells();
     const DeviceHostMemory<real_t>& cgto_normalization_factors = hf_.get_cgto_normalization_factors();
     const DeviceHostMemory<real_t>& boys_grid = hf_.get_boys_grid();
     const int verbose = hf_.get_verbose();
-
     const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
-    const real_t schwarz_screening_threshold = hf_.get_schwarz_screening_threshold();
 
     // compute upper bounds of primitive-shell-pair
     gpu::computeSchwarzUpperBounds(
-        shell_type_infos,
-        shell_pair_type_infos,
-        primitive_shells.device_ptr(), 
-        boys_grid.device_ptr(), 
-        cgto_normalization_factors.device_ptr(), 
-        schwarz_upper_bound_factors.device_ptr(),   // schwarz_upper_bound_factorsに√(pq|pq)の値がはいっている
-        verbose
-    );
-
+        shell_type_infos, shell_pair_type_infos,
+        primitive_shells.device_ptr(), boys_grid.device_ptr(),
+        cgto_normalization_factors.device_ptr(),
+        schwarz_upper_bound_factors.device_ptr(), verbose);
 
     const size_t num_primitive_shell_pairs = primitive_shells.size() * (primitive_shells.size() + 1) / 2;
-    size_t2* d_primitive_shell_pair_indices;
-    // Use tracked_cudaMalloc so hybrid --cpu mode falls back to host calloc.
-    d_primitive_shell_pair_indices = tracked_syclMalloc<size_t2>(num_primitive_shell_pairs, q_ct1);
+    size_t2* d_psi;
+    d_psi = tracked_syclMalloc<size_t2>(num_primitive_shell_pairs, q_ct1);
 
     int pair_idx = 0;
 //    const int threads_per_block = 1024;
     size_t max_wg = q_ct1.get_device().get_info<sycl::info::device::max_work_group_size>();
     size_t threads_per_block = std::min<size_t>(1024, max_wg);
-    for(int s0 = 0; s0 < shell_type_infos.size(); s0++){
-        for(int s1 = s0; s1 < shell_type_infos.size(); s1++){
+    for (int s0 = 0; s0 < (int)shell_type_infos.size(); s0++) {
+        for (int s1 = s0; s1 < (int)shell_type_infos.size(); s1++) {
             const size_t count = shell_pair_type_infos[pair_idx].count;
             const size_t start = shell_pair_type_infos[pair_idx].start_index;
 
@@ -633,9 +645,8 @@ void ERI_RI::precomputation() {
                 const int num_blocks = (count + threads_per_block - 1) / threads_per_block;
                 q_ct1.submit([&](sycl::handler &cgh) {
                     auto
-                        d_primitive_shell_pair_indices_shell_pair_type_infos_pair_idx_start_index_ct0 =
-                            &d_primitive_shell_pair_indices
-                                [shell_pair_type_infos[pair_idx].start_index];
+                        d_psi_shell_pair_type_infos_pair_idx_start_index_ct0 =
+                            &d_psi[shell_pair_type_infos[pair_idx].start_index];
                     auto shell_pair_type_infos_pair_idx_count_ct1 =
                     shell_pair_type_infos[pair_idx].count;
                     auto s0_s1_ct2 = s0 == s1;
@@ -645,16 +656,16 @@ void ERI_RI::precomputation() {
                     cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
                         [=](sycl::nd_item<1> item_ct1) {
                             generatePrimitiveShellPairIndices( item_ct1, 
-                                d_primitive_shell_pair_indices_shell_pair_type_infos_pair_idx_start_index_ct0,
+                                d_psi_shell_pair_type_infos_pair_idx_start_index_ct0,
                                 shell_pair_type_infos_pair_idx_count_ct1, s0_s1_ct2,
                                 shell_type_infos_s1_count_ct3);
                         });
                 });
+                q_ct1.wait_and_throw();
                 real_t* keys_begin = &schwarz_upper_bound_factors.device_ptr() [shell_pair_type_infos[pair_idx].start_index];
                 real_t* keys_end = keys_begin + shell_pair_type_infos[pair_idx].count;
 
-                size_t2* values_begin = &d_primitive_shell_pair_indices [shell_pair_type_infos[pair_idx].start_index];
-                size_t count = shell_pair_type_infos[pair_idx].count;
+                size_t2* values_begin = &d_psi[shell_pair_type_infos[pair_idx].start_index];
 
                 // zip(keys, values)
                 auto zipped_begin = dpl::make_zip_iterator(keys_begin, values_begin);
@@ -670,25 +681,17 @@ void ERI_RI::precomputation() {
             } else
 #endif
             {
-                // === CPU path: generate indices in original order, skip Schwarz sort ===
-                // In CPU mode schwarz_upper_bound_factors are all 1.0 (no screening),
-                // so a sort would only scramble primitives to no effect.  Leave them
-                // in basis-index order so group_contracted_shells sees them in the
-                // same sequence as the untouched GPU case (important for determinism).
-                size_t2* h_pair = &d_primitive_shell_pair_indices[start];
-                const bool is_symmetric = (s0 == s1);
+                size_t2* h_pair = &d_psi[start];
+                const bool is_sym = (s0 == s1);
                 const size_t ns1 = shell_type_infos[s1].count;
                 for (size_t id = 0; id < count; ++id) {
                     size_t r1, r2;
-                    if (is_symmetric) {
+                    if (is_sym) {
                         r2 = (size_t)((std::sqrt(8.0 * (double)id + 1.0) - 1.0) / 2.0);
                         while ((r2 + 1) * (r2 + 2) / 2 <= id) ++r2;
                         while (r2 > 0 && r2 * (r2 + 1) / 2 > id) --r2;
                         r1 = id - r2 * (r2 + 1) / 2;
-                    } else {
-                        r1 = id / ns1;
-                        r2 = id % ns1;
-                    }
+                    } else { r1 = id / ns1; r2 = id % ns1; }
                     h_pair[id] = {r1, r2};
                 }
             }
@@ -698,15 +701,11 @@ void ERI_RI::precomputation() {
     }
     q_ct1.wait_and_throw();
 
-    // compute upper bounds of  aux-shell
+    // compute upper bounds of aux-shell
     gpu::computeAuxiliarySchwarzUpperBounds(
-        auxiliary_shell_type_infos_, 
-        auxiliary_primitive_shells_.device_ptr(), 
-        boys_grid.device_ptr(), 
-        auxiliary_cgto_normalization_factors_.device_ptr(), 
-        auxiliary_schwarz_upper_bound_factors.device_ptr(),   // auxiliary_schwarz_upper_bound_factorsに√(pq|pq)の値がはいっている
-        verbose
-    );
+        auxiliary_shell_type_infos_, auxiliary_primitive_shells_.device_ptr(),
+        boys_grid.device_ptr(), auxiliary_cgto_normalization_factors_.device_ptr(),
+        auxiliary_schwarz_upper_bound_factors.device_ptr(), verbose);
 
     for (const auto &s : auxiliary_shell_type_infos_) {
 #ifndef GANSU_CPU_ONLY
@@ -725,33 +724,43 @@ void ERI_RI::precomputation() {
 #endif
     }
 
+    d_persistent_shell_pair_indices_ = d_psi;
+    num_persistent_shell_pairs_ = num_primitive_shell_pairs;
+    q_ct1.wait_and_throw();
+}
 
-    // Zero-initialize B matrix before computation (defensive: prevent stale GPU memory)
+void ERI_RI::precomputation() {
+    sycl::queue& q_ct1 = gpu::GPUHandle::syclqueue();
+    // Step 1: Schwarz + shell pairs + aux Schwarz
+    precompute_schwarz_and_shell_pairs(q_ct1);
+
+    // Step 2: Build full B matrix (uses persisted shell pair indices from step 1)
+    const std::vector<ShellTypeInfo>& shell_type_infos = hf_.get_shell_type_infos();
+    const std::vector<ShellPairTypeInfo>& shell_pair_type_infos = hf_.get_shell_pair_type_infos();
+    const DeviceHostMemory<PrimitiveShell>& primitive_shells = hf_.get_primitive_shells();
+    const DeviceHostMemory<real_t>& cgto_normalization_factors = hf_.get_cgto_normalization_factors();
+    const DeviceHostMemory<real_t>& boys_grid = hf_.get_boys_grid();
+    const real_t schwarz_screening_threshold = hf_.get_schwarz_screening_threshold();
+    const int verbose = hf_.get_verbose();
+
     q_ct1.memset(intermediate_matrix_B_.device_ptr(), 0,
                (size_t)num_auxiliary_basis_ * num_basis_ * num_basis_ * sizeof(real_t));
 
     gpu::compute_RI_IntermediateMatrixB(
-        shell_type_infos, 
-        shell_pair_type_infos,
-        primitive_shells.device_ptr(),
-        cgto_normalization_factors.device_ptr(),
+        shell_type_infos, shell_pair_type_infos,
+        primitive_shells.device_ptr(), cgto_normalization_factors.device_ptr(),
         auxiliary_shell_type_infos_,
         auxiliary_primitive_shells_.device_ptr(),
         auxiliary_cgto_normalization_factors_.device_ptr(),
         intermediate_matrix_B_.device_ptr(),
-        d_primitive_shell_pair_indices,
+        d_persistent_shell_pair_indices_,
         schwarz_upper_bound_factors.device_ptr(),
         auxiliary_schwarz_upper_bound_factors.device_ptr(),
         schwarz_screening_threshold,
-        num_basis_,
-        num_auxiliary_basis_,
-        boys_grid.device_ptr(),
-        verbose
-        );
+        num_basis_, num_auxiliary_basis_,
+        boys_grid.device_ptr(), verbose);
 
-//    tracked_syclFree(d_primitive_shell_pair_indices);
     q_ct1.wait();
-    tracked_syclFree(d_primitive_shell_pair_indices);
 }
 
 

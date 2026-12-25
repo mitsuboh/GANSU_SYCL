@@ -13,7 +13,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <sycl/sycl.hpp>
+//#include <sycl/sycl.hpp>
 #include "gpu_manager.hpp"
 #include "profiler.hpp"
 #include <iomanip>  // For std::setw and std::setfill
@@ -115,8 +115,8 @@ ScopedTimer::ScopedTimer(const std::string& name) : functionName(name) {
 }
 
 ScopedTimer::~ScopedTimer() {
-    sycl::queue& workq = gpu::GPUHandle::syclqueue();
-    workq.wait_and_throw();
+//    sycl::queue& workq = gpu::GPUHandle::syclqueue();
+//    workq.wait_and_throw();
     GlobalProfiler::stop(functionName);
 }
 

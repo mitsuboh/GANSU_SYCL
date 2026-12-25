@@ -231,6 +231,25 @@ public:
     }
 
     /**
+     * @brief Release all allocated memory early (before destructor).
+     * Safe to call multiple times; subsequent calls are no-ops.
+     */
+    void release() {
+        if (gpu::gpu_available()) {
+            if (device_ptr_) {
+                sycl::free(device_ptr_, *owning_queue_); track_deallocation(device_bytes_); }
+            if (host_ptr_) sycl::free(host_ptr_, *owning_queue_);
+        } else {
+            if (host_ptr_) std::free(host_ptr_);
+        }
+        device_ptr_ = nullptr;
+        host_ptr_ = nullptr;
+        size_ = 0;
+        device_bytes_ = 0;
+        host_bytes_ = 0;
+    }
+
+    /**
      * @brief Allocates memory on the device.
      * 
      * This method must be implemented by derived classes.
@@ -417,6 +436,13 @@ public:
 
     this->host_bytes_   = this->size_ * sizeof(T);
     this->device_bytes_ = this->size_ * sizeof(T);
+    // Handle zero-size allocation
+    if (this->size_ == 0) {
+        this->host_ptr_ = nullptr;
+        this->device_ptr_ = nullptr;
+        this->owning_queue_ = nullptr;
+        return;
+    }
 
     if (allocate_host_memory_in_advance) {
         try {
@@ -671,6 +697,9 @@ public:
      * @return Pointer to the device memory.
      */
     T* device_ptr() { return memory_manager_.device_ptr(); }
+
+    /// Release all memory early (before destructor).
+    void release() { memory_manager_.release(); rows_ = 0; cols_ = 0; }
 
     /**
      * @brief Gets the const device pointer to the matrix data.

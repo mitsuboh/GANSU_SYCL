@@ -660,7 +660,7 @@ void EOMCCSDOperator::extract_eri_blocks(const real_t* d_eri_mo) {
     d_eri_oovv_ = tracked_syclMalloc<real_t>(oovv_size, workq);
 
     size_t ovvo_size = (size_t)nocc * nvir * nvir * nocc;
-    d_eri_oovv_ = tracked_syclMalloc<real_t>(ovvo_size, workq);
+    d_eri_ovvo_ = tracked_syclMalloc<real_t>(ovvo_size, workq);
 
     size_t ovvv_size = (size_t)nocc * nvir * nvir * nvir;
     d_eri_ovvv_ = tracked_syclMalloc<real_t>(ovvv_size, workq);

@@ -5294,15 +5294,13 @@ void computeThreeCenterERIs(
             const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
             const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
             cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                       [=](sycl::nd_item<1> item_ct1) {
-                gpu::launch_3center_kernel( item_ct1,
+                       [=](sycl::nd_item<1> item) {
+                gpu::launch_3center_kernel( item,
                     s0, s1, s2,
                     d_three_center_eri, d_primitive_shells,
                     d_auxiliary_primitive_shells, d_cgto_normalization_factors,
                     d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
-                    num_tasks, num_basis, 
-                    dp_ind,
-                    schwarz_bound,
+                    num_tasks, num_basis, dp_ind, schwarz_bound,
                     d_auxiliary_schwarz_upper_bound_factors, 
                     schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
             });
@@ -5343,6 +5341,96 @@ sycl::event submit_schwarz_kernel(sycl::queue& workq, sycl::nd_range<1> launch_r
                     d_upper_bound_factors);
             });
             });
+}
+
+/**
+ * @brief Compute 3-center ERIs for a single auxiliary shell type into a chunk buffer.
+ *
+ * Uses pointer-offset trick: the kernel writes to g_result[r * nbas² + ...] where r = c->basis_index.
+ * By passing (d_chunk - aux_basis_offset * nbas²) as the output pointer, the actual writes
+ * land at d_chunk[(r - aux_basis_offset) * nbas² + ...], giving a compact [nfunc_chunk × nbas²] output.
+ */
+void computeThreeCenterERIs_for_aux_type(sycl::queue& workq,
+    const std::vector<ShellTypeInfo>& shell_type_infos,
+    const std::vector<ShellPairTypeInfo>& shell_pair_type_infos,
+    const PrimitiveShell* d_primitive_shells,
+    const real_t* d_cgto_normalization_factors,
+    const ShellTypeInfo& aux_shell_info,
+    int aux_type_angular_momentum,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    real_t* d_chunk,
+    const size_t2* d_primitive_shell_pair_indices,
+    const int num_basis,
+    const int num_auxiliary_basis,
+    const real_t* d_boys_grid,
+    const real_t* d_schwarz_upper_bound_factors,
+    const real_t* d_auxiliary_schwarz_upper_bound_factors,
+    const real_t schwarz_screening_threshold,
+    size_t aux_basis_offset,
+    int nfunc_chunk)
+{
+#ifndef GANSU_CPU_ONLY
+    if (!gpu_available()) return;
+
+    const int threads_per_block = 128;
+    const int shell_type_count = shell_type_infos.size();
+
+    // Apply pointer offset so kernel writes land in the compact chunk buffer
+    real_t* d_output_shifted = d_chunk - (size_t)aux_basis_offset * (size_t)num_basis * (size_t)num_basis;
+
+    const int s2 = aux_type_angular_momentum;
+    const ShellTypeInfo shell_s2 = aux_shell_info;
+
+    std::vector<sycl::event> events;
+    events.reserve(shell_type_count * (shell_type_count + 1) / 2);
+
+    // Launch all kernels on the provided stream (caller manages synchronization)
+    for (int s0 = 0; s0 < shell_type_count; ++s0) {
+        for (int s1 = s0; s1 < shell_type_count; ++s1) {
+
+            const ShellTypeInfo shell_s0 = shell_type_infos[s0];
+            const ShellTypeInfo shell_s1 = shell_type_infos[s1];
+
+            const size_t num_tasks =
+            ((s0 == s1)
+                ? ((size_t)shell_s0.count * (shell_s0.count + 1) / 2)
+                : ((size_t)shell_s0.count * shell_s1.count))
+            * (size_t)shell_s2.count;
+
+            if (num_tasks == 0) continue;
+
+            const size_t num_blocks = (num_tasks + threads_per_block - 1) / threads_per_block;
+            const int pair_idx = calcIdx_triangular_(s0, s1, shell_type_count);
+            const size_t start_index = shell_pair_type_infos[pair_idx].start_index;
+            const size_t2* dp_ind = &d_primitive_shell_pair_indices[start_index];
+            const double* schwarz_bound = &d_schwarz_upper_bound_factors[start_index];
+
+            sycl::event ev = workq.submit([&](sycl::handler& cgh) {
+
+                cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+                    [=](sycl::nd_item<1> item) {
+                        gpu::launch_3center_kernel(item,
+                            s0, s1, s2,
+                            d_output_shifted, d_primitive_shells, d_auxiliary_primitive_shells,
+                            d_cgto_normalization_factors,
+                            d_auxiliary_cgto_normalization_factors,
+                            shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
+                            dp_ind, schwarz_bound, d_auxiliary_schwarz_upper_bound_factors,
+                            schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid
+                        );
+                    });
+            });
+
+            events.push_back(ev);
+        }
+    }
+
+    for (auto& ev : events) {
+        ev.wait_and_throw();
+    }
+
+#endif // !GANSU_CPU_ONLY
 }
 
 
@@ -7959,9 +8047,7 @@ void computeFockMatrix_RI_SemiDirect_UHF(
                             d_B, d_primitive_shells, d_auxiliary_primitive_shells,
                             d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
                             shell_s0_nooff, shell_s1_nooff, shell_s2,
-                            num_tasks, nao,
-                            dp_ind,
-                            schwarz_bound,
+                            num_tasks, nao, dp_ind, schwarz_bound,
                             d_auxiliary_schwarz_upper_bound_factors, 
                             schwarz_screening_threshold, naux, d_boys_grid);
                     });

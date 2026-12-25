@@ -1028,7 +1028,6 @@ private:
             );
         }
 
-
         if(verbose){
             // copy the fock matrix to the host memory
             fock_matrix.toHost();

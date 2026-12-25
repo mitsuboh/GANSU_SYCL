@@ -167,7 +167,7 @@ static void compute_eom_ccsd_impl(RHF& rhf, const real_t* d_eri_ao, int n_states
                                                     na_active, num_frozen); 
                     });
             });
-            workq.wait();
+            workq.wait_and_throw();
         }
 
         d_eps_for_op = d_eps + num_frozen;
