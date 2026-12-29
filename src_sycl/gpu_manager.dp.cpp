@@ -14,6 +14,7 @@
  */
 
 #include <cmath>
+#include <cstdio>
 #include "gpu_manager.hpp"
 #include "int1e.hpp"
 #include "int2e.hpp"
@@ -50,6 +51,36 @@
 
 
 namespace gansu::gpu{
+//Ikei Debug
+static void check_nan(
+    sycl::queue& q,
+    const char* name,
+    const real_t* d_ptr,
+    size_t count)
+{
+    q.wait_and_throw();
+
+    std::vector<real_t> h(count);
+
+    q.memcpy(
+        h.data(),
+        d_ptr,
+        count * sizeof(real_t)
+    ).wait_and_throw();
+
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(h[i])) {
+            std::fprintf(
+                stderr,
+                "[NaN/Inf] %s[%zu] = %.17g\n",
+                name, i, h[i]
+            );
+
+            __builtin_trap();
+        }
+    }
+}
+
 
 // ============================================================================
 // GPU availability detection (SYCL replacement for CUDA version)
@@ -6896,6 +6927,59 @@ void computeInverseByDtrsm(real_t* two_center_eris, real_t* two_center_eris_inve
 
 
 
+template<int S0, int S1, int S2>
+void submit_c_kernel(
+    sycl::queue& workq, int num_blocks, int threads_per_block,
+    real_t* d_c, const real_t* d_density_matrix, const PrimitiveShell* d_shell,
+    const PrimitiveShell* d_shell_aux, const real_t* d_cgto_nomalization_factors,
+    const real_t* d_auxiliary_cgto_nomalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
+    int64_t num_tasks, int num_basis,
+    const size_t2* d_primitive_shell_pair_indices,
+    const double* d_schwarz_upper_bound_factors,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const double* d_boys_grid)
+{
+    workq.submit([&](sycl::handler& cgh) {
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(
+                num_blocks * threads_per_block,
+                threads_per_block
+            ),
+            [=](sycl::nd_item<1> item) {
+
+                launch_c_kernel<S0, S1, S2>(item,
+                    d_c, d_density_matrix, d_shell, d_shell_aux, d_cgto_nomalization_factors,
+                    d_auxiliary_cgto_nomalization_factors, shell_s0, shell_s1, shell_s2, num_tasks,
+                    num_basis, d_primitive_shell_pair_indices, d_schwarz_upper_bound_factors,
+                    d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis,
+                    d_boys_grid
+                );
+            }
+        );
+    });
+}
+
+#define SUBMIT_C_KERNEL(A, B, C) \
+    submit_c_kernel<A, B, C>( \
+        streams[stream_id++], \
+        num_blocks, threads_per_block, \
+        d_c, d_density_matrix, \
+        d_primitive_shells, \
+        d_auxiliary_primitive_shells, \
+        d_cgto_nomalization_factors, \
+        d_auxiliary_cgto_nomalization_factors, \
+        shell_s0, shell_s1, shell_s2, \
+        num_tasks, num_basis, \
+        &d_primitive_shell_pair_indices[start_index], \
+        &d_schwarz_upper_bound_factors[start_index], \
+        d_auxiliary_schwarz_upper_bound_factors, \
+        schwarz_screening_threshold, \
+        num_auxiliary_basis, d_boys_grid)
+
 
 void compute_RI_Direct_c_array(
     const std::vector<ShellTypeInfo>& shell_type_infos, 
@@ -6965,7 +7049,7 @@ const int threads_per_block = 128;
 
         const int pair_index = calcIdx_triangular_(s0, s1, shell_type_count);
         const size_t start_index = shell_pair_type_infos[pair_index].start_index;
-
+/*
         streams[stream_id++].submit([&](sycl::handler& cgh){
         cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
             [=](sycl::nd_item<1> item_ct1) {
@@ -6976,6 +7060,34 @@ const int threads_per_block = 128;
             d_auxiliary_schwarz_upper_bound_factors,schwarz_screening_threshold,num_auxiliary_basis,d_boys_grid);
         });
         });
+*/
+        if(s0==0 && s1==0 && s2==0) SUBMIT_C_KERNEL(0, 0, 0);
+        else if(s0==0 && s1==0 && s2==1) SUBMIT_C_KERNEL(0, 0, 1);
+        else if(s0==0 && s1==0 && s2==2) SUBMIT_C_KERNEL(0, 0, 2);
+        else if(s0==0 && s1==0 && s2==3) SUBMIT_C_KERNEL(0, 0, 3);
+        else if(s0==0 && s1==1 && s2==0) SUBMIT_C_KERNEL(0, 1, 0);
+        else if(s0==0 && s1==1 && s2==1) SUBMIT_C_KERNEL(0, 1, 1);
+        else if(s0==0 && s1==1 && s2==2) SUBMIT_C_KERNEL(0, 1, 2);
+        else if(s0==0 && s1==1 && s2==3) SUBMIT_C_KERNEL(0, 1, 3);
+        else if(s0==1 && s1==1 && s2==0) SUBMIT_C_KERNEL(1, 1, 0);
+        else if(s0==1 && s1==1 && s2==1) SUBMIT_C_KERNEL(1, 1, 1);
+        else if(s0==1 && s1==1 && s2==2) SUBMIT_C_KERNEL(1, 1, 2);
+        else if(s0==1 && s1==1 && s2==3) SUBMIT_C_KERNEL(1, 1, 3);
+        #if defined(COMPUTE_D_BASIS)
+        else if(s0==0 && s1==2 && s2==0) SUBMIT_C_KERNEL(0, 2, 0);
+        else if(s0==0 && s1==2 && s2==1) SUBMIT_C_KERNEL(0, 2, 1);
+        else if(s0==0 && s1==2 && s2==2) SUBMIT_C_KERNEL(0, 2, 2);
+        else if(s0==0 && s1==2 && s2==3) SUBMIT_C_KERNEL(0, 2, 0);
+        else if(s0==1 && s1==2 && s2==0) SUBMIT_C_KERNEL(1, 2, 1);
+        else if(s0==1 && s1==2 && s2==1) SUBMIT_C_KERNEL(1, 2, 2);
+        else if(s0==1 && s1==2 && s2==2) SUBMIT_C_KERNEL(1, 2, 0);
+        else if(s0==1 && s1==2 && s2==3) SUBMIT_C_KERNEL(1, 2, 1);
+        else if(s0==2 && s1==2 && s2==0) SUBMIT_C_KERNEL(2, 2, 2);
+        else if(s0==2 && s1==2 && s2==1) SUBMIT_C_KERNEL(2, 2, 0);
+        else if(s0==2 && s1==2 && s2==2) SUBMIT_C_KERNEL(2, 2, 1);
+        else if(s0==2 && s1==2 && s2==3) SUBMIT_C_KERNEL(2, 2, 2);
+        #endif
+        else SUBMIT_C_KERNEL(3, 3, 3);
 
 /*
         direct_ri_c_J_kernel_t c_kernel;
@@ -7025,7 +7137,7 @@ const int threads_per_block = 128;
     }
     // syncronize streams
     for (int i = 0; i <num_kernels ; i++) {
-        streams[i].wait();
+        streams[i].wait_and_throw();
     }
 /*
     // syncronize streams
@@ -7037,6 +7149,54 @@ const int threads_per_block = 128;
     }
 */
 }
+
+
+template<int S0, int S1, int S2>
+void submit_J_kernel(
+    sycl::queue& workq, int num_blocks, int threads_per_block,
+    real_t* d_J, const real_t* d_t, const PrimitiveShell* d_pshell,
+    const PrimitiveShell* d_pshell_aux, const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
+    int64_t num_tasks, int num_basis,
+    const size_t2* d_primitive_shell_pair_indices,
+    const double* d_upper_bound_factors,
+    const double* d_auxiliary_upper_bound_factors,
+    const double schwarz_screening_threshold,
+    int num_auxiliary_basis, const double* d_boys_grid)    
+{
+        workq.submit([&](sycl::handler& cgh){
+        cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+            [=](sycl::nd_item<1> item) {
+            launch_J_kernel<S0,S1,S2>(item,
+                d_J, d_t, d_pshell, d_pshell_aux,
+                d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
+                shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
+                d_primitive_shell_pair_indices,
+                d_upper_bound_factors,
+                d_auxiliary_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis,
+                d_boys_grid);
+        });
+        });
+}
+
+#define SUBMIT_J_KERNEL(A, B, C) \
+    submit_J_kernel<A, B, C>( \
+        streams[stream_id++], \
+        num_blocks, threads_per_block, \
+        d_J, d_t, \
+        d_primitive_shells, \
+        d_auxiliary_primitive_shells, \
+        d_cgto_nomalization_factors, \
+        d_auxiliary_cgto_nomalization_factors, \
+        shell_s0, shell_s1, shell_s2, \
+        num_tasks, num_basis, \
+        &d_primitive_shell_pair_indices[start_index], \
+        &d_schwarz_upper_bound_factors[start_index], \
+        d_auxiliary_schwarz_upper_bound_factors, \
+        schwarz_screening_threshold, \
+        num_auxiliary_basis, d_boys_grid)
+
 
 
 void compute_RI_Direct_J_matrix(
@@ -7107,7 +7267,7 @@ const int threads_per_block = 128;
 
         const int pair_index = calcIdx_triangular_(s0, s1, shell_type_count);
         const size_t start_index = shell_pair_type_infos[pair_index].start_index;
-
+/*
         streams[stream_id++].submit([&](sycl::handler& cgh){
         cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
             [=](sycl::nd_item<1> item_ct1) {
@@ -7118,6 +7278,35 @@ const int threads_per_block = 128;
             d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
         });
         });
+*/
+
+        if(s0==0 && s1==0 && s2==0) SUBMIT_J_KERNEL(0, 0, 0);
+        else if(s0==0 && s1==0 && s2==1) SUBMIT_J_KERNEL(0, 0, 1);
+        else if(s0==0 && s1==0 && s2==2) SUBMIT_J_KERNEL(0, 0, 2);
+        else if(s0==0 && s1==0 && s2==3) SUBMIT_J_KERNEL(0, 0, 3);
+        else if(s0==0 && s1==1 && s2==0) SUBMIT_J_KERNEL(0, 1, 0);
+        else if(s0==0 && s1==1 && s2==1) SUBMIT_J_KERNEL(0, 1, 1);
+        else if(s0==0 && s1==1 && s2==2) SUBMIT_J_KERNEL(0, 1, 2);
+        else if(s0==0 && s1==1 && s2==3) SUBMIT_J_KERNEL(0, 1, 3);
+        else if(s0==1 && s1==1 && s2==0) SUBMIT_J_KERNEL(1, 1, 0);
+        else if(s0==1 && s1==1 && s2==1) SUBMIT_J_KERNEL(1, 1, 1);
+        else if(s0==1 && s1==1 && s2==2) SUBMIT_J_KERNEL(1, 1, 2);
+        else if(s0==1 && s1==1 && s2==3) SUBMIT_J_KERNEL(1, 1, 3);
+        #if defined(COMPUTE_D_BASIS)
+        else if(s0==0 && s1==2 && s2==0) SUBMIT_J_KERNEL(0, 2, 0);
+        else if(s0==0 && s1==2 && s2==1) SUBMIT_J_KERNEL(0, 2, 1);
+        else if(s0==0 && s1==2 && s2==2) SUBMIT_J_KERNEL(0, 2, 2);
+        else if(s0==0 && s1==2 && s2==3) SUBMIT_J_KERNEL(0, 2, 0);
+        else if(s0==1 && s1==2 && s2==0) SUBMIT_J_KERNEL(1, 2, 1);
+        else if(s0==1 && s1==2 && s2==1) SUBMIT_J_KERNEL(1, 2, 2);
+        else if(s0==1 && s1==2 && s2==2) SUBMIT_J_KERNEL(1, 2, 0);
+        else if(s0==1 && s1==2 && s2==3) SUBMIT_J_KERNEL(1, 2, 1);
+        else if(s0==2 && s1==2 && s2==0) SUBMIT_J_KERNEL(2, 2, 2);
+        else if(s0==2 && s1==2 && s2==1) SUBMIT_J_KERNEL(2, 2, 0);
+        else if(s0==2 && s1==2 && s2==2) SUBMIT_J_KERNEL(2, 2, 1);
+        else if(s0==2 && s1==2 && s2==3) SUBMIT_J_KERNEL(2, 2, 2);
+        #endif
+        else SUBMIT_J_KERNEL(3, 3, 3);
 
 /*        
         direct_ri_c_J_kernel_t J_kernel;
@@ -7267,7 +7456,6 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
     // cublas関数ように、column-majorにしておく
     transposeMatrixInPlace(d_decomposed_two_center_eris, num_auxiliary_basis);
 
-
     // cを求める
     compute_RI_Direct_c_array(shell_type_infos,
                               shell_pair_type_infos,
@@ -7286,8 +7474,14 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
                               d_schwarz_upper_bound_factors,
                               d_auxiliary_schwarz_upper_bound_factors,
                               verbose);
+check_nan(
+    workq,
+    "c_before_trsv",
+    d_c,
+    num_auxiliary_basis
+);
 //    cudaDeviceSynchronize();
-
+workq.wait_and_throw();
 
     // Ly=cをyについて解く   
     oneapi::mkl::blas::column_major::trsv(
@@ -7310,6 +7504,13 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
         d_decomposed_two_center_eris, num_auxiliary_basis,
         d_c, 1
     );
+check_nan(
+    workq,
+    "c_after_trsv",
+    d_c,
+    num_auxiliary_basis
+);
+
 
 /*
     // Ly=cをyについて解く   
@@ -7354,7 +7555,14 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
                               d_schwarz_upper_bound_factors,
                               d_auxiliary_schwarz_upper_bound_factors,
                               verbose);
+check_nan(
+    workq,
+    "J_after_kernel",
+    d_J,
+    num_basis * num_basis
+);
 //    cudaDeviceSynchronize();
+workq.wait_and_throw();
 
 //    cudaFree(d_c);
     tracked_syclFree(d_c);
@@ -7422,7 +7630,7 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
 //    cudaMalloc((void**)&d_coefficient_matrix_diff, sizeof(real_t) * num_basis * num_basis);
 //    cudaMemcpy(d_coefficient_matrix_diff, d_coefficient_matrix_prev, sizeof(real_t) * num_basis * num_basis, cudaMemcpyDeviceToDevice);
     real_t* d_coefficient_matrix_diff = tracked_syclMalloc<real_t>(num_basis * num_basis, workq);
-    workq.memset(d_coefficient_matrix_diff, 0.0, sizeof(real_t) * num_basis * num_basis).wait();
+    workq.memcpy(d_coefficient_matrix_diff, d_coefficient_matrix_prev, sizeof(real_t) * num_basis * num_basis).wait_and_throw();
 
 //    calcDiffMatrix<<< ((num_basis * num_basis) + 1024 - 1) / 1024, 1024>>>(d_coefficient_matrix, d_coefficient_matrix_diff, num_basis); //d_coefficient_matrix_diff = |C_new - C_prev|
 
@@ -7442,6 +7650,13 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
     
     
     transposeMatrixInPlace(d_coefficient_matrix_diff, num_basis);
+//Ikei_debug
+check_nan(
+    workq,
+    "C_diff",
+    d_coefficient_matrix_diff,
+    num_basis * num_basis
+);
     transposeMatrixInPlace(d_coefficient_matrix_prev, num_basis);
 
 
@@ -7454,8 +7669,8 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
 //    cudaStream_t stream_main, stream_sub;
 //    cudaStreamCreateWithFlags(&stream_main, cudaStreamNonBlocking);
 //    cudaStreamCreateWithFlags(&stream_sub, cudaStreamNonBlocking);
-    sycl::queue queue_main{sycl::gpu_selector_v};
-    sycl::queue queue_sub{sycl::gpu_selector_v};
+//    sycl::queue queue_main{sycl::gpu_selector_v};
+//    sycl::queue queue_sub{sycl::gpu_selector_v};
 
 
 
@@ -7501,9 +7716,10 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
 
 
 //    cublasSetStream(cublasHandle, stream_main);
-    sycl::queue& mainq = workqs[0];
+//    sycl::queue& mainq = workqs[0];
     for(int iter = 0; iter < num_electrons/2; iter++) {
-        mainq.memset(d_W_diff, 0.0, sizeof(real_t) * num_basis * num_auxiliary_basis).wait();
+//        mainq.memset(d_W_diff, 0.0, sizeof(real_t) * num_basis * num_auxiliary_basis).wait();
+        workq.memset(d_W_diff, 0.0, sizeof(real_t) * num_basis * num_auxiliary_basis).wait();
 //        cudaMemset(d_W_diff, 0.0, sizeof(real_t)*num_basis*num_auxiliary_basis);
         
         // d_schwarz_upper_bound_factors
@@ -7599,21 +7815,26 @@ auto boys_grid            = d_boys_grid;
             stream_id++;
         }
 
-
+//Ikei Debug
+check_nan(
+    workq,
+    "W_diff",
+    d_W_diff,
+    num_basis * num_auxiliary_basis
+);
     
-
 
 //        cudaMemcpyAsync(d_Z_prev, &h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis], sizeof(real_t) * num_basis * num_auxiliary_basis, cudaMemcpyHostToDevice, stream_sub);
 
-        queue_sub.memcpy(d_Z_prev, &h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis],
+        workq.memcpy(d_Z_prev, &h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis],
             sizeof(real_t) * num_basis * num_auxiliary_basis
-        ).wait();
+        ).wait_and_throw();
 
 //        cudaDeviceSynchronize();
 
 
         oneapi::mkl::blas::column_major::gemm(
-            queue_main,
+            workq,
             oneapi::mkl::transpose::trans,      // CUBLAS_OP_T
             oneapi::mkl::transpose::nontrans,   // CUBLAS_OP_N
             num_auxiliary_basis,                // M
@@ -7625,11 +7846,18 @@ auto boys_grid            = d_boys_grid;
             alpha,
             d_Z_prev, num_auxiliary_basis       // C, ldc
         );
+//Ikei Debug
+check_nan(
+    workq,
+    "Z_prev",
+    d_Z_prev,
+    num_basis * num_auxiliary_basis
+);
 
-        queue_main.wait();
+        workq.wait_and_throw();
 
         oneapi::mkl::blas::column_major::gemm(
-            queue_main,
+            workq,
             oneapi::mkl::transpose::trans,      // CUBLAS_OP_T
             oneapi::mkl::transpose::nontrans,   // CUBLAS_OP_N
             row,                                // M
@@ -7641,7 +7869,13 @@ auto boys_grid            = d_boys_grid;
             alpha,
             d_K, row                            // C, ldc
         );
-
+//Ikei Debug
+check_nan(
+    workq,
+    "K",
+    d_K,
+    num_basis * num_basis
+);
 
 /*
         cublasDgemm(
@@ -7683,23 +7917,35 @@ auto boys_grid            = d_boys_grid;
 
 */
 
-        queue_sub.memcpy(&h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis], d_Z_prev,
+        workq.memcpy(&h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis], d_Z_prev,
             sizeof(real_t) * num_basis * num_auxiliary_basis
-        ).wait();
+        ).wait_and_throw();
 
 //        cudaMemcpyAsync(&h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis], d_Z_prev, sizeof(real_t) * num_basis*num_auxiliary_basis, cudaMemcpyDeviceToHost, stream_sub);
         
 //        cudaDeviceSynchronize();
     }
 // Device-to-device memcpy（非同期）
-        queue_sub.memcpy(
+        workq.memcpy(
             d_coefficient_matrix_prev,
             d_coefficient_matrix,
             sizeof(real_t) * num_basis * num_basis
         );
+check_nan(
+    workq,
+    "J",
+    d_J,
+    num_basis * num_basis
+);
 
+check_nan(
+    workq,
+    "K",
+    d_K,
+    num_basis * num_basis
+);
 // Fock 行列カーネル（CUDA kernel → SYCL parallel_for）
-        queue_main.parallel_for(
+        workq.parallel_for(
             sycl::nd_range<1>(num_blocks * num_threads, num_threads),
             [=](sycl::nd_item<1> item) {
                 computeFockMatrix_RI_RHF_kernel(item,
@@ -7708,9 +7954,16 @@ auto boys_grid            = d_boys_grid;
             }
         );
 
+//Ikei Debug
+check_nan(
+    workq,
+    "Fock",
+    d_fock_matrix,
+    num_basis * num_basis
+);
 // cudaDeviceSynchronize() 相当
-        queue_main.wait();
-        queue_sub.wait();
+//        workq.wait();
+        workq.wait_and_throw();
 
 // メモリ解放（cudaFree → sycl::free）
         tracked_syclFree(d_J);
