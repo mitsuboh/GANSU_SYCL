@@ -5392,6 +5392,239 @@ inline int calcIdx_triangular_(int a, int b, int N){
 }
 
 
+inline bool use_rys_3center(int s0, int s1, int s2)
+{
+    bool use_rys = (s0 >= N_ORBITAL_TYPE_BASIS || s1 >= N_ORBITAL_TYPE_BASIS || s2 >= N_ORBITAL_TYPE_AUX);
+#if !defined(COMPUTE_D_BASIS)
+    use_rys = use_rys || (s0 >= 2 || s1 >= 2);
+#endif
+#if !defined(COMPUTE_G_AUX)
+    use_rys = use_rys || (s2 >= 4);
+#endif
+    return use_rys;
+}
+
+template<int s0, int s1, int s2>
+sycl::event  submit_3center_kernel(
+    sycl::queue& workq, int num_blocks, int threads_per_block,
+    real_t* d_three_center_eri,
+    const PrimitiveShell* d_shell,
+    const PrimitiveShell* d_shell_aux, const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
+    int64_t num_tasks, int num_basis,
+    const size_t2* dp_ind, const double* schwarz_bound,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const double* d_boys_grid)
+{
+    return workq.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+                   [=](sycl::nd_item<1> item) {
+            gpu::launch_3center_kernel<s0, s1, s2>(item,
+                d_three_center_eri, d_shell,
+                d_shell_aux, d_cgto_normalization_factors,
+                d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
+                num_tasks, num_basis, dp_ind, schwarz_bound,
+                d_auxiliary_schwarz_upper_bound_factors, 
+                schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
+        });
+        });
+}
+
+
+#define SUBMIT_3CENTER(S0, S1, S2)                                  \
+    submit_3center_kernel<S0, S1, S2>(                              \
+        workq, num_blocks, threads_per_block,                       \
+        d_three_center_eri,                                         \
+        d_primitive_shells,                                        \
+        d_auxiliary_primitive_shells,                              \
+        d_cgto_normalization_factors,                               \
+        d_auxiliary_cgto_normalization_factors,                     \
+        shell_s0, shell_s1, shell_s2,                               \
+        num_tasks, num_basis,                                       \
+        dp_ind, schwarz_bound,                                      \
+        d_auxiliary_schwarz_upper_bound_factors,                    \
+        schwarz_screening_threshold,                                \
+        num_auxiliary_basis, d_boys_grid)
+
+sycl::event submit_3c_rys(
+    sycl::queue& workq, int num_blocks, int threads_per_block,
+    real_t* d_three_center_eri,
+    const PrimitiveShell* d_shell,
+    const PrimitiveShell* d_shell_aux, const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
+    int64_t num_tasks, int num_basis,
+    const size_t2* dp_ind, const double* schwarz_bound,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const double* d_boys_grid)
+{
+    return workq.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+            [=](sycl::nd_item<1> item) {
+                Rys_int3c2e( item,
+                    d_three_center_eri, d_shell,
+                    d_shell_aux, d_cgto_normalization_factors,
+                    d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2,
+                    num_tasks, num_basis, dp_ind, schwarz_bound,
+                    d_auxiliary_schwarz_upper_bound_factors,
+                    schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
+            });
+    });
+}
+
+#define SUBMIT_3CENTER_RYS()                                      \
+    submit_3c_rys(                                                \
+        workq, num_blocks, threads_per_block,                     \
+        d_three_center_eri,                                       \
+        d_primitive_shells,                                       \
+        d_auxiliary_primitive_shells,                             \
+        d_cgto_normalization_factors,                             \
+        d_auxiliary_cgto_normalization_factors,                   \
+        shell_s0, shell_s1, shell_s2,                             \
+        num_tasks, num_basis,                                     \
+        dp_ind, schwarz_bound,                                    \
+        d_auxiliary_schwarz_upper_bound_factors,                  \
+        schwarz_screening_threshold,                              \
+        num_auxiliary_basis, d_boys_grid)
+
+sycl::event submit_3center(
+    sycl::queue& workq,
+    int s0, int s1, int s2,
+    int num_blocks,
+    int threads_per_block,
+    real_t* d_three_center_eri,
+    const PrimitiveShell* d_primitive_shells,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0,
+    ShellTypeInfo shell_s1,
+    ShellTypeInfo shell_s2,
+    int64_t num_tasks,
+    int num_basis,
+    const size_t2* dp_ind,
+    const double* schwarz_bound,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const double* d_boys_grid)
+{
+    // 共通の起動引数
+#define SUBMIT_3CENTER_LOCAL(S0, S1, S2)                         \
+    submit_3center_kernel<S0, S1, S2>(                           \
+        workq, num_blocks, threads_per_block,                    \
+        d_three_center_eri,                                      \
+        d_primitive_shells,                                      \
+        d_auxiliary_primitive_shells,                            \
+        d_cgto_normalization_factors,                            \
+        d_auxiliary_cgto_normalization_factors,                  \
+        shell_s0, shell_s1, shell_s2,                            \
+        num_tasks, num_basis,                                    \
+        dp_ind, schwarz_bound,                                   \
+        d_auxiliary_schwarz_upper_bound_factors,                 \
+        schwarz_screening_threshold,                             \
+        num_auxiliary_basis, d_boys_grid)
+
+    if (use_rys_3center(s0, s1, s2)) {
+        return submit_3c_rys(
+            workq, num_blocks, threads_per_block,
+            d_three_center_eri,
+            d_primitive_shells,
+            d_auxiliary_primitive_shells,
+            d_cgto_normalization_factors,
+            d_auxiliary_cgto_normalization_factors,
+            shell_s0, shell_s1, shell_s2,
+            num_tasks, num_basis,
+            dp_ind, schwarz_bound,
+            d_auxiliary_schwarz_upper_bound_factors,
+            schwarz_screening_threshold,
+            num_auxiliary_basis, d_boys_grid);
+    }
+
+    // s0, s1, s2 は実行時変数なのでテンプレートを選択する
+    switch (s0) {
+    case 0:
+        switch (s1) {
+        case 0:
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(0, 0, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(0, 0, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(0, 0, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(0, 0, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(0, 0, 4);
+            }
+            break;
+
+        case 1:
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(0, 1, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(0, 1, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(0, 1, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(0, 1, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(0, 1, 4);
+            }
+            break;
+
+        case 2:
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(0, 2, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(0, 2, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(0, 2, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(0, 2, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(0, 2, 4);
+            }
+            break;
+        }
+        break;
+
+    case 1:
+        switch (s1) {
+        case 1:
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(1, 1, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(1, 1, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(1, 1, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(1, 1, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(1, 1, 4);
+            }
+            break;
+
+        case 2:
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(1, 2, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(1, 2, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(1, 2, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(1, 2, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(1, 2, 4);
+            }
+            break;
+        }
+        break;
+
+    case 2:
+        if (s1 == 2) {
+            switch (s2) {
+            case 0: return SUBMIT_3CENTER_LOCAL(2, 2, 0);
+            case 1: return SUBMIT_3CENTER_LOCAL(2, 2, 1);
+            case 2: return SUBMIT_3CENTER_LOCAL(2, 2, 2);
+            case 3: return SUBMIT_3CENTER_LOCAL(2, 2, 3);
+            case 4: return SUBMIT_3CENTER_LOCAL(2, 2, 4);
+            }
+        }
+        break;
+    }
+
+#undef SUBMIT_3CENTER_LOCAL
+
+    throw std::runtime_error(
+        "submit_3center: unsupported shell combination");
+}
+
 void computeThreeCenterERIs(
     const std::vector<ShellTypeInfo>& shell_type_infos,
     const std::vector<ShellPairTypeInfo>& shell_pair_type_infos,
@@ -5471,8 +5704,31 @@ void computeThreeCenterERIs(
 
         const size_t num_tasks = ( (s0==s1) ? ((size_t)shell_s0.count*(shell_s0.count+1)/2) : ((size_t)shell_s0     .count*shell_s1.count) ) * (size_t)shell_s2.count; // the number of pairs of primitive shells = the number of t     hreads
         const size_t num_blocks = (num_tasks + threads_per_block - 1) / threads_per_block; // the number of blo     cks
+        const size_t shell_pair_index = shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index;
+        const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
+        const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
 
-        sycl::event ev = 
+        sycl::event ev = submit_3center(
+            workq,
+            s0, s1, s2,
+            num_blocks,
+            threads_per_block,
+            d_three_center_eri,
+            d_primitive_shells,
+            d_auxiliary_primitive_shells,
+            d_cgto_normalization_factors,
+            d_auxiliary_cgto_normalization_factors,
+            shell_s0, shell_s1, shell_s2,
+            num_tasks,
+            num_basis,
+            dp_ind,
+            schwarz_bound,
+            d_auxiliary_schwarz_upper_bound_factors,
+            schwarz_screening_threshold,
+            num_auxiliary_basis,
+            d_boys_grid);
+
+/*
             workq.submit([&](sycl::handler& cgh){
             const size_t shell_pair_index = shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index;
             const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
@@ -5489,6 +5745,7 @@ void computeThreeCenterERIs(
                     schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
             });
             });
+*/
 
         events.push_back(ev);
 
@@ -5590,21 +5847,14 @@ void computeThreeCenterERIs_for_aux_type(sycl::queue& workq,
             const size_t2* dp_ind = &d_primitive_shell_pair_indices[start_index];
             const double* schwarz_bound = &d_schwarz_upper_bound_factors[start_index];
 
-            sycl::event ev = workq.submit([&](sycl::handler& cgh) {
-
-                cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                    [=](sycl::nd_item<1> item) {
-                        gpu::launch_3center_kernel(item,
-                            s0, s1, s2,
-                            d_output_shifted, d_primitive_shells, d_auxiliary_primitive_shells,
-                            d_cgto_normalization_factors,
-                            d_auxiliary_cgto_normalization_factors,
-                            shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
-                            dp_ind, schwarz_bound, d_auxiliary_schwarz_upper_bound_factors,
-                            schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid
-                        );
-                    });
-            });
+            sycl::event ev = submit_3center(
+                workq, s0, s1, s2,
+                num_blocks, threads_per_block,
+                d_output_shifted, d_primitive_shells, d_auxiliary_primitive_shells,
+                d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
+                shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
+                dp_ind, schwarz_bound, d_auxiliary_schwarz_upper_bound_factors,
+                schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
 
             events.push_back(ev);
         }
@@ -8293,6 +8543,7 @@ void computeFockMatrix_RI_Direct_v2(
         const int threads_per_block = 128;
         const int shell_type_count = shell_type_infos.size();
         const int auxiliary_shell_type_count = auxiliary_shell_type_infos.size();
+        std::vector<sycl::event> events;
 
         for (int s0 = 0; s0 < shell_type_count; ++s0) {
             for (int s1 = s0; s1 < shell_type_count; ++s1) {
@@ -8313,32 +8564,23 @@ void computeFockMatrix_RI_Direct_v2(
                     // Direct RI's pair indices are absolute, so pass start_index=0 for bra.
                     ShellTypeInfo shell_s0_nooff = shell_s0;  shell_s0_nooff.start_index = 0;
                     ShellTypeInfo shell_s1_nooff = shell_s1;  shell_s1_nooff.start_index = 0;
-
-
-
-                    workq.submit([&](sycl::handler& cgh){
                     const size_t shell_pair_index = shell_pair_type_infos[pair_idx].start_index;
                     const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
                     const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
-                    cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                              [=](sycl::nd_item<1> item) {
-                        gpu::launch_3center_kernel(item,
-                            s0, s1, s2,
-                            d_B, d_primitive_shells,
-                            d_auxiliary_primitive_shells, d_cgto_normalization_factors,
-                            d_auxiliary_cgto_normalization_factors,
-                            shell_s0_nooff, shell_s1_nooff, shell_s2,
-                            num_tasks, num_basis, 
-                            dp_ind,
-                            schwarz_bound,
-                            d_auxiliary_schwarz_upper_bound_factors, 
-                            schwarz_screening_threshold, naux, d_boys_grid);
-                    });
-                    });
+
+                    sycl::event ev = submit_3center(
+                        workq, s0, s1, s2,
+                        num_blocks, threads_per_block,
+                        d_B, d_primitive_shells, d_auxiliary_primitive_shells,
+                        d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
+                        shell_s0_nooff, shell_s1_nooff, shell_s2, num_tasks, num_basis,
+                        dp_ind, schwarz_bound, d_auxiliary_schwarz_upper_bound_factors,
+                        schwarz_screening_threshold, naux, d_boys_grid);
+                    events.push_back(ev);
                 }
             }
         }
-        workq.wait_and_throw();
+        sycl::event::wait_and_throw(events);
     }
 
     // -----------------------------------------------
@@ -8514,6 +8756,7 @@ void computeFockMatrix_RI_SemiDirect_UHF(
         const int threads_per_block = 128;
         const int shell_type_count = shell_type_infos.size();
         const int auxiliary_shell_type_count = auxiliary_shell_type_infos.size();
+        std::vector<sycl::event> events;
 
         for (int s0 = 0; s0 < shell_type_count; ++s0) {
             for (int s1 = s0; s1 < shell_type_count; ++s1) {
@@ -8531,7 +8774,23 @@ void computeFockMatrix_RI_SemiDirect_UHF(
 
                     ShellTypeInfo shell_s0_nooff = shell_s0;  shell_s0_nooff.start_index = 0;
                     ShellTypeInfo shell_s1_nooff = shell_s1;  shell_s1_nooff.start_index = 0;
+                    const size_t shell_pair_index = shell_pair_type_infos[pair_idx].start_index;
+                    const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
+                    const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
 
+                    sycl::event ev = submit_3center(
+                        workq, s0, s1, s2,
+                        num_blocks, threads_per_block,
+                        d_B, d_primitive_shells, d_auxiliary_primitive_shells,
+                        d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,
+                        shell_s0_nooff, shell_s1_nooff, shell_s2,
+                        num_tasks, nao, dp_ind, schwarz_bound,
+                        d_auxiliary_schwarz_upper_bound_factors,
+                        schwarz_screening_threshold, naux, d_boys_grid);
+
+                    events.push_back(ev);
+
+/*
                     workq.submit([&](sycl::handler& cgh){
                     const size_t shell_pair_index = shell_pair_type_infos[pair_idx].start_index;
                     const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
@@ -8548,10 +8807,11 @@ void computeFockMatrix_RI_SemiDirect_UHF(
                             schwarz_screening_threshold, naux, d_boys_grid);
                     });
                     });
+*/
                 }
             }
         }
-        workq.wait();
+        sycl::event::wait_and_throw(events);
     }
 
     oneapi::mkl::blas::column_major::trsm(workq, oneapi::mkl::side::right, oneapi::mkl::uplo::upper,

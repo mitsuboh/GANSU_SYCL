@@ -1631,6 +1631,7 @@ static real_t* build_temporary_B_matrix(
         const int threads_per_block = 128;
         const int shell_type_count = shell_type_infos.size();
         const int auxiliary_shell_type_count = auxiliary_shell_type_infos.size();
+        std::vector<sycl::event> events;
 
         for (int s0 = 0; s0 < shell_type_count; ++s0) {
             for (int s1 = s0; s1 < shell_type_count; ++s1) {
@@ -1648,26 +1649,23 @@ static real_t* build_temporary_B_matrix(
 
                     ShellTypeInfo shell_s0_nooff = shell_s0;  shell_s0_nooff.start_index = 0;
                     ShellTypeInfo shell_s1_nooff = shell_s1;  shell_s1_nooff.start_index = 0;
+                    const size_t shell_pair_index = shell_pair_type_infos[pair_idx].start_index;
+                    const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
+                    const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
 
-                    workq.submit([&](sycl::handler& cgh){
-                      const size_t shell_pair_index = shell_pair_type_infos[pair_idx].start_index;
-                      const size_t2* dp_ind = &d_primitive_shell_pair_indices[shell_pair_index];
-                      const double* schwarz_bound = &d_schwarz_upper_bound_factors[shell_pair_index];
-                      cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
-                        [=](sycl::nd_item<1> item) {
-                          gpu::launch_3center_kernel(item,
-                             s0, s1, s2,
-                             d_B, d_primitive_shells,
-                             d_auxiliary_primitive_shells, d_cgto_normalization_factors,
-                             d_auxiliary_cgto_normalization_factors,
-                             shell_s0_nooff, shell_s1_nooff, shell_s2,
-                             num_tasks, nao,
-                             dp_ind,
-                             schwarz_bound,
-                             d_auxiliary_schwarz_upper_bound_factors,
-                             schwarz_screening_threshold, naux, d_boys_grid);
-                       });
-                     });
+                    sycl::event ev = gpu::submit_3center(
+                        workq, s0, s1, s2,
+                        num_blocks, threads_per_block,
+                        d_B, d_primitive_shells,
+                        d_auxiliary_primitive_shells, d_cgto_normalization_factors,
+                        d_auxiliary_cgto_normalization_factors,
+                        shell_s0_nooff, shell_s1_nooff, shell_s2,
+                        num_tasks, nao, dp_ind, schwarz_bound,
+                        d_auxiliary_schwarz_upper_bound_factors,
+                        schwarz_screening_threshold, naux, d_boys_grid);
+
+                    events.push_back(ev);
+
 /*
                     gpu::get_3center_kernel(s0, s1, s2)<<<num_blocks, threads_per_block>>>(
                         d_B, d_primitive_shells, d_auxiliary_primitive_shells,
@@ -1682,7 +1680,7 @@ static real_t* build_temporary_B_matrix(
                 }
             }
         }
-        workq.wait();
+        sycl::event::wait_and_throw(events);
     }
 
     // Step 2: B = L^{-1} × raw_3center (via DTRSM)

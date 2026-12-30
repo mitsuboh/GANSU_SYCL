@@ -84,6 +84,7 @@ void ERI_RI_Hash_RHF::precomputation() {
         const int tpb = 128;
         const int stc = shell_type_infos.size();
         const int atc = auxiliary_shell_type_infos_.size();
+        std::vector<sycl::event> events;
         for (int s0 = 0; s0 < stc; ++s0)
             for (int s1 = s0; s1 < stc; ++s1)
                 for (int s2 = 0; s2 < atc; ++s2) {
@@ -94,34 +95,26 @@ void ERI_RI_Hash_RHF::precomputation() {
                     int pi = s0 * stc - s0*(s0+1)/2 + s1;
                     ShellTypeInfo s0n = ss0; s0n.start_index = 0;
                     ShellTypeInfo s1n = ss1; s1n.start_index = 0;
-                    workq.submit([&](sycl::handler& cgh){
-                      const size_t shell_pair_index = shell_pair_type_infos[pi].start_index;
-                      const size_t2* dp_ind = &primitive_shell_pair_indices.device_ptr()[shell_pair_index];
-                      const double* schwarz_bound = &schwarz_upper_bound_factors.device_ptr()[shell_pair_index];
-                      const auto* prim_shells = hf_.get_primitive_shells().device_ptr();
-                      const auto* cgto_norm = hf_.get_cgto_normalization_factors().device_ptr();
-                      const auto* aux_shells = auxiliary_primitive_shells_.device_ptr();
-                      const auto* aux_cgto_norm = auxiliary_cgto_normalization_factors_.device_ptr();
-                      const auto* aux_schwarz = auxiliary_schwarz_upper_bound_factors.device_ptr();
-                      const auto* boys_grid = hf_.get_boys_grid().device_ptr();
-                      const double schwarz_thresh = hf_.get_schwarz_screening_threshold();
-                      const int naux_local = naux;
-                        cgh.parallel_for(sycl::nd_range<1>(nb * tpb, tpb),
-                          [=](sycl::nd_item<1> item) {
-                            gpu::launch_3center_kernel(item,
-                                  s0, s1, s2,
-                                  d_3c, prim_shells,
-                                  aux_shells,
-                                  cgto_norm,
-                                  aux_cgto_norm,
-                                  s0n, s1n, ss2, nt, nao,
-                                  dp_ind,
-                                  schwarz_bound,
-                                  aux_schwarz,
-                                  schwarz_thresh, naux_local,
-                                  boys_grid);
-                            });
-                          });
+                    const size_t shell_pair_index = shell_pair_type_infos[pi].start_index;
+                    const size_t2* dp_ind = &primitive_shell_pair_indices.device_ptr()[shell_pair_index];
+                    const double* schwarz_bound = &schwarz_upper_bound_factors.device_ptr()[shell_pair_index];
+                    const auto* prim_shells = hf_.get_primitive_shells().device_ptr();
+                    const auto* cgto_norm = hf_.get_cgto_normalization_factors().device_ptr();
+                    const auto* aux_shells = auxiliary_primitive_shells_.device_ptr();
+                    const auto* aux_cgto_norm = auxiliary_cgto_normalization_factors_.device_ptr();
+                    const auto* aux_schwarz = auxiliary_schwarz_upper_bound_factors.device_ptr();
+                    const auto* boys_grid = hf_.get_boys_grid().device_ptr();
+                    const double schwarz_thresh = hf_.get_schwarz_screening_threshold();
+
+                    sycl::event ev = gpu::submit_3center(
+                        workq, s0, s1, s2, nb, tpb, d_3c, prim_shells,
+                        aux_shells, cgto_norm, aux_cgto_norm,
+                        s0n, s1n, ss2, nt, nao, dp_ind,
+                        schwarz_bound, aux_schwarz, schwarz_thresh,
+                        naux, boys_grid);
+
+                    events.push_back(ev);
+
 /*
                     dpct::kernel_launcher::launch(
                         gpu::get_3center_kernel(s0, s1, s2), nb, tpb, 0, 0,
@@ -139,7 +132,8 @@ void ERI_RI_Hash_RHF::precomputation() {
                         hf_.get_boys_grid().device_ptr());
 */
                 }
-        workq.wait_and_throw();
+
+        sycl::event::wait_and_throw(events);
     }
 
     // Extract COO (host-side for simplicity)

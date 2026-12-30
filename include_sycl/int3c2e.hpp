@@ -39,6 +39,29 @@
 
 namespace gansu::gpu{
 
+sycl::event submit_3center(
+    sycl::queue& workq,
+    int s0, int s1, int s2,
+    int num_blocks,
+    int threads_per_block,
+    real_t* d_three_center_eri,
+    const PrimitiveShell* d_primitive_shells,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0,
+    ShellTypeInfo shell_s1,
+    ShellTypeInfo shell_s2,
+    int64_t num_tasks,
+    int num_basis,
+    const size_t2* dp_ind,
+    const double* schwarz_bound,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const double* d_boys_grid);
+
+
 __inline__ double calcNormsWOFact2_3center(double alpha, double beta, double gamma, int sum_ang1,  int sum_ang2,  int sum_ang3){
     return sycl::pow(2.0, sum_ang1 + sum_ang2 + sum_ang3)
            // * pow(factorial2_gpu(2.0*i1-1.0)*factorial2_gpu(2.0*j1-1.0)*factorial2_gpu(2.0*k1-1.0)*factorial2_gpu(2.0*l1-1.0)*factorial2_gpu(2.0*m1-1.0)*factorial2_gpu(2.0*n1-1.0)*factorial2_gpu(2.0*i2-1.0)*factorial2_gpu(2.0*k2-1.0)*factorial2_gpu(2.0*m2-1.0), -0.5)
@@ -2255,14 +2278,9 @@ void calc_ppg_gpu(sycl::nd_item<1>& item_ct1, real_t *g_result, const PrimitiveS
 
 
 
-inline int calcIdx_triangular(int a, int b, int N){
+inline constexpr int calcIdx_triangular(int a, int b, int N){
     return (int)(a*N - (a*(a-1))/2) + (b-a);
 }
-
-
-
-
-
 
 
 
@@ -2741,37 +2759,17 @@ void Rys_int3c2e(sycl::nd_item<1>& item,
 }
 
 
-inline void launch_3center_kernel(sycl::nd_item<1>& item_ct1, int a, int b, int c, real_t* args, const PrimitiveShell* shell1, const PrimitiveShell* shell2, const real_t* param1, const real_t* param2, ShellTypeInfo info1, ShellTypeInfo info2, ShellTypeInfo info3, int64_t var1, int var2, const size_t2* dp_ind, const double* g_u, const double* g_a, const double s_s_th,
-int var3, const double* param3) {
+template<int a, int b, int c>
+inline void launch_3center_kernel(sycl::nd_item<1>& item_ct1,
+//    int a, int b, int c,
+    real_t* args, const PrimitiveShell* shell1, const PrimitiveShell* shell2,
+    const real_t* param1, const real_t* param2, ShellTypeInfo info1, ShellTypeInfo info2, ShellTypeInfo info3,
+    int64_t var1, int var2, const size_t2* dp_ind, const double* g_u, const double* g_a, const double s_s_th,
+    int var3, const double* param3) {
     // Fallback to Rys quadrature for shell types beyond specialized kernels
-    if (a >= N_ORBITAL_TYPE_BASIS || b >= N_ORBITAL_TYPE_BASIS || c >= N_ORBITAL_TYPE_AUX) {
-        Rys_int3c2e(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
-        dp_ind, g_u, g_a, s_s_th, var3, param3);
-        return;
-    }
+    // Fall back is moved into gpu_manager.cpp
 
-#if !defined(COMPUTE_D_BASIS)
-    if (a >= 2 || b >= 2) {
-        // printf("Caution: calling generic int3c2e kernel.\n");
-//        MD_int3c2e_1T1SP(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
-//        dp_ind, g_u, g_a, s_s_th, var3, param3);
-        Rys_int3c2e(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
-        dp_ind, g_u, g_a, s_s_th, var3, param3);
-        return;
-    }
-#endif
-#if !defined(COMPUTE_G_AUX)
-    if (c >= 4) {
-        // printf("Caution: calling generic int3c2e kernel.\n");
-//        MD_int3c2e_1T1SP(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
-//        dp_ind, g_u, g_a, s_s_th, var3, param3);
-        Rys_int3c2e(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
-        dp_ind, g_u, g_a, s_s_th, var3, param3);
-        return;
-    }
-#endif
-
-        int idx = calcIdx_triangular(a, b, N_ORBITAL_TYPE_BASIS) * N_ORBITAL_TYPE_AUX + c;
+        constexpr int idx = calcIdx_triangular(a, b, N_ORBITAL_TYPE_BASIS) * N_ORBITAL_TYPE_AUX + c;
         switch (idx) {
             case 0: calc_sss_gpu(item_ct1, args, shell1, shell2, param1, param2, info1, info2, info3, var1, var2,
                     dp_ind, g_u, g_a, s_s_th, var3, param3); break;
