@@ -51,36 +51,6 @@
 
 
 namespace gansu::gpu{
-//Ikei Debug
-static void check_nan(
-    sycl::queue& q,
-    const char* name,
-    const real_t* d_ptr,
-    size_t count)
-{
-    q.wait_and_throw();
-
-    std::vector<real_t> h(count);
-
-    q.memcpy(
-        h.data(),
-        d_ptr,
-        count * sizeof(real_t)
-    ).wait_and_throw();
-
-    for (size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(h[i])) {
-            std::fprintf(
-                stderr,
-                "[NaN/Inf] %s[%zu] = %.17g\n",
-                name, i, h[i]
-            );
-
-            __builtin_trap();
-        }
-    }
-}
-
 
 // ============================================================================
 // GPU availability detection (SYCL replacement for CUDA version)
@@ -7938,12 +7908,6 @@ void computeFockMatrix_RI_Direct_RHF(const real_t* d_density_matrix, const real_
                               d_schwarz_upper_bound_factors,
                               d_auxiliary_schwarz_upper_bound_factors,
                               verbose);
-check_nan(
-    workq,
-    "c_before_trsv",
-    d_c,
-    num_auxiliary_basis
-);
 //    cudaDeviceSynchronize();
 workq.wait_and_throw();
 
@@ -7968,13 +7932,6 @@ workq.wait_and_throw();
         d_decomposed_two_center_eris, num_auxiliary_basis,
         d_c, 1
     );
-check_nan(
-    workq,
-    "c_after_trsv",
-    d_c,
-    num_auxiliary_basis
-);
-
 
 /*
     // Ly=cをyについて解く   
@@ -8019,12 +7976,6 @@ check_nan(
                               d_schwarz_upper_bound_factors,
                               d_auxiliary_schwarz_upper_bound_factors,
                               verbose);
-check_nan(
-    workq,
-    "J_after_kernel",
-    d_J,
-    num_basis * num_basis
-);
 //    cudaDeviceSynchronize();
 workq.wait_and_throw();
 
@@ -8114,13 +8065,6 @@ workq.wait_and_throw();
     
     
     transposeMatrixInPlace(d_coefficient_matrix_diff, num_basis);
-//Ikei_debug
-check_nan(
-    workq,
-    "C_diff",
-    d_coefficient_matrix_diff,
-    num_basis * num_basis
-);
     transposeMatrixInPlace(d_coefficient_matrix_prev, num_basis);
 
 
@@ -8308,14 +8252,6 @@ auto boys_grid            = d_boys_grid;
             stream_id++;
         }
 
-//Ikei Debug
-check_nan(
-    workq,
-    "W_diff",
-    d_W_diff,
-    num_basis * num_auxiliary_basis
-);
-    
 
 //        cudaMemcpyAsync(d_Z_prev, &h_Z_tensor_prev[(size_t)iter * num_basis * num_auxiliary_basis], sizeof(real_t) * num_basis * num_auxiliary_basis, cudaMemcpyHostToDevice, stream_sub);
 
@@ -8339,13 +8275,6 @@ check_nan(
             alpha,
             d_Z_prev, num_auxiliary_basis       // C, ldc
         );
-//Ikei Debug
-check_nan(
-    workq,
-    "Z_prev",
-    d_Z_prev,
-    num_basis * num_auxiliary_basis
-);
 
         workq.wait_and_throw();
 
@@ -8362,13 +8291,6 @@ check_nan(
             alpha,
             d_K, row                            // C, ldc
         );
-//Ikei Debug
-check_nan(
-    workq,
-    "K",
-    d_K,
-    num_basis * num_basis
-);
 
 /*
         cublasDgemm(
@@ -8424,19 +8346,7 @@ check_nan(
             d_coefficient_matrix,
             sizeof(real_t) * num_basis * num_basis
         );
-check_nan(
-    workq,
-    "J",
-    d_J,
-    num_basis * num_basis
-);
 
-check_nan(
-    workq,
-    "K",
-    d_K,
-    num_basis * num_basis
-);
 // Fock 行列カーネル（CUDA kernel → SYCL parallel_for）
         workq.parallel_for(
             sycl::nd_range<1>(num_blocks * num_threads, num_threads),
@@ -8447,13 +8357,6 @@ check_nan(
             }
         );
 
-//Ikei Debug
-check_nan(
-    workq,
-    "Fock",
-    d_fock_matrix,
-    num_basis * num_basis
-);
 // cudaDeviceSynchronize() 相当
 //        workq.wait();
         workq.wait_and_throw();
