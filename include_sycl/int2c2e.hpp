@@ -1313,8 +1313,9 @@ void Rys_int2c2e(const sycl::nd_item<1>& item,
 
 
     
-SYCL_EXTERNAL
-inline void launch_2center_kernel(const sycl::nd_item<1>& item_ct1, int a, int b,
+template<int a, int b>
+inline void launch_2center_kernel(const sycl::nd_item<1>& item_ct1,
+//                                  int a, int b,
                                   real_t* out,
                                   const PrimitiveShell* primitives,
                                   const real_t* coord,
@@ -1328,21 +1329,11 @@ inline void launch_2center_kernel(const sycl::nd_item<1>& item_ct1, int a, int b
 {
     constexpr int N = N_ORBITAL_TYPE_AUX;
 
-    // Fallback to Rys quadrature for shell types beyond specialized kernels
-    if (a >= N || b >= N) {
-        Rys_int2c2e(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
-        return;
-    }
-#if !defined(COMPUTE_G_AUX)
-    if (a >= 4 || b >= 4) {
-        // printf("Caution: calling generic int2c2e kernel.\n");
-//        MD_int2c2e_1T1SP(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
-        Rys_int2c2e(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs, g_u_b_factors, schwarz_scrn_th, b, boys_table);
-        return;
-     }
-#endif
+// Fallback to Rys quadrature for shell types beyond specialized kernels.
+//    if (a >= N || b >= N) { ....
+// But this fallback process was moved to submit_2center_kernel.
 
-        int index = a * N - (a * (a - 1)) / 2 + (b - a);  // 上三角インデックス
+        constexpr int index = a * N - (a * (a - 1)) / 2 + (b - a);  // 上三角インデックス
 
         switch (index) {
             case 0:  calc_ss_gpu(item_ct1, out, primitives, coord, a_info, b_info, num_shell_pairs,

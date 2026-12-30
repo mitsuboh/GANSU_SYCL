@@ -5143,6 +5143,93 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+template <int S0, int S1>
+void submit_2center_kernel(sycl::queue& workq,
+    int num_blocks, int threads_per_block,
+    real_t* d_two_center_eri,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1,
+    int num_shell_pairs,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const real_t* d_boys_grid)
+{
+    workq.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+            [=](sycl::nd_item<1> item) {
+                gpu::launch_2center_kernel<S0, S1>(
+                    item,
+                    d_two_center_eri,
+                    d_auxiliary_primitive_shells,
+                    d_auxiliary_cgto_normalization_factors,
+                    shell_s0, shell_s1, num_shell_pairs,
+                    d_auxiliary_schwarz_upper_bound_factors,
+                    schwarz_screening_threshold,
+                    num_auxiliary_basis, d_boys_grid);
+            });
+    });
+}
+
+#define SUBMIT_2CENTER(S0, S1)                                      \
+    submit_2center_kernel<S0, S1>(                                  \
+        workq, num_blocks, threads_per_block,                       \
+        d_two_center_eri,                                           \
+        d_auxiliary_primitive_shells,                               \
+        d_auxiliary_cgto_normalization_factors,                     \
+        shell_s0, shell_s1, num_shell_pairs,                         \
+        d_auxiliary_schwarz_upper_bound_factors,                    \
+        schwarz_screening_threshold,                                \
+        num_auxiliary_basis, d_boys_grid)
+
+inline void submit_2center_rys(
+    sycl::queue& workq,
+    int num_blocks,
+    int threads_per_block,
+    real_t* d_two_center_eri,
+    const PrimitiveShell* d_auxiliary_primitive_shells,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0,
+    ShellTypeInfo shell_s1,
+    int num_shell_pairs,
+    const double* d_auxiliary_schwarz_upper_bound_factors,
+    double schwarz_screening_threshold,
+    int num_auxiliary_basis,
+    const real_t* d_boys_grid,
+    int s1)
+{
+    workq.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(
+                num_blocks * threads_per_block,
+                threads_per_block),
+            [=](sycl::nd_item<1> item_ct1) {
+                gpu::Rys_int2c2e(
+                    item_ct1,
+                    d_two_center_eri,
+                    d_auxiliary_primitive_shells,
+                    d_auxiliary_cgto_normalization_factors,
+                    shell_s0, shell_s1, num_shell_pairs,
+                    d_auxiliary_schwarz_upper_bound_factors,
+                    schwarz_screening_threshold,
+                    s1, d_boys_grid);
+            });
+    });
+}
+
+#define SUBMIT_2CENTER_RYS()                                      \
+    submit_2center_rys(                                           \
+        workq, num_blocks, threads_per_block,                     \
+        d_two_center_eri,                                         \
+        d_auxiliary_primitive_shells,                             \
+        d_auxiliary_cgto_normalization_factors,                   \
+        shell_s0, shell_s1, num_shell_pairs,                       \
+        d_auxiliary_schwarz_upper_bound_factors,                  \
+        schwarz_screening_threshold,                              \
+        num_auxiliary_basis, d_boys_grid, s1)
+
 void computeTwoCenterERIs(
     const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos,
     const PrimitiveShell* d_auxiliary_primitive_shells,
@@ -5209,6 +5296,71 @@ void computeTwoCenterERIs(
 
 
         // real_t*, PrimitiveShell*, real_t*, ShellTypeInfo, ShellTypeInfo, int, int
+        bool use_rys = (s0 >= N_ORBITAL_TYPE_AUX || s1 >= N_ORBITAL_TYPE_AUX);
+
+#if !defined(COMPUTE_G_AUX)
+        use_rys = use_rys || (s0 >= 4 || s1 >= 4);
+#endif
+        if (use_rys) {
+            SUBMIT_2CENTER_RYS();
+        }
+        else {
+        switch (s0) {
+        case 0:
+            switch (s1) {
+            case 0: SUBMIT_2CENTER(0, 0); break;
+            case 1: SUBMIT_2CENTER(0, 1); break;
+            case 2: SUBMIT_2CENTER(0, 2); break;
+            case 3: SUBMIT_2CENTER(0, 3); break;
+            case 4: SUBMIT_2CENTER(0, 4); break;
+            default:
+                throw std::runtime_error("Invalid s1 for s0=0");
+            }
+            break;
+        
+        case 1:
+            switch (s1) {
+            case 1: SUBMIT_2CENTER(1, 1); break;
+            case 2: SUBMIT_2CENTER(1, 2); break;
+            case 3: SUBMIT_2CENTER(1, 3); break;
+            case 4: SUBMIT_2CENTER(1, 4); break;
+            default:
+                throw std::runtime_error("Invalid s1 for s0=1");
+            }
+            break;
+
+        case 2:
+            switch (s1) {
+            case 2: SUBMIT_2CENTER(2, 2); break;
+            case 3: SUBMIT_2CENTER(2, 3); break;
+            case 4: SUBMIT_2CENTER(2, 4); break;
+            default:
+                throw std::runtime_error("Invalid s1 for s0=2");
+            }
+            break;
+
+        case 3:
+            switch (s1) {
+            case 3: SUBMIT_2CENTER(3, 3); break;
+            case 4: SUBMIT_2CENTER(3, 4); break;
+            default:
+                throw std::runtime_error("Invalid s1 for s0=3");
+            }
+            break;
+
+        case 4:
+            switch (s1) {
+            case 4: SUBMIT_2CENTER(4, 4); break;
+            default:
+                throw std::runtime_error("Invalid s1 for s0=4");
+            }
+            break;
+
+        default:
+            throw std::runtime_error("Invalid s0");
+        }
+        }
+/*
             workq.submit([&](sycl::handler& cgh){
             cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
                        [=](sycl::nd_item<1> item_ct1) {
@@ -5220,6 +5372,7 @@ void computeTwoCenterERIs(
                     schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
             });
             });
+*/
 
         if(verbose){
             std::cout << "(" << shell_type_to_shell_name(s0) << "|" << shell_type_to_shell_name(s1) << "): ";
@@ -6931,8 +7084,8 @@ template<int S0, int S1, int S2>
 void submit_c_kernel(
     sycl::queue& workq, int num_blocks, int threads_per_block,
     real_t* d_c, const real_t* d_density_matrix, const PrimitiveShell* d_shell,
-    const PrimitiveShell* d_shell_aux, const real_t* d_cgto_nomalization_factors,
-    const real_t* d_auxiliary_cgto_nomalization_factors,
+    const PrimitiveShell* d_shell_aux, const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
     ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
     int64_t num_tasks, int num_basis,
     const size_t2* d_primitive_shell_pair_indices,
@@ -6952,8 +7105,8 @@ void submit_c_kernel(
             [=](sycl::nd_item<1> item) {
 
                 launch_c_kernel<S0, S1, S2>(item,
-                    d_c, d_density_matrix, d_shell, d_shell_aux, d_cgto_nomalization_factors,
-                    d_auxiliary_cgto_nomalization_factors, shell_s0, shell_s1, shell_s2, num_tasks,
+                    d_c, d_density_matrix, d_shell, d_shell_aux, d_cgto_normalization_factors,
+                    d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, num_tasks,
                     num_basis, d_primitive_shell_pair_indices, d_schwarz_upper_bound_factors,
                     d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis,
                     d_boys_grid
@@ -6970,8 +7123,8 @@ void submit_c_kernel(
         d_c, d_density_matrix, \
         d_primitive_shells, \
         d_auxiliary_primitive_shells, \
-        d_cgto_nomalization_factors, \
-        d_auxiliary_cgto_nomalization_factors, \
+        d_cgto_normalization_factors, \
+        d_auxiliary_cgto_normalization_factors, \
         shell_s0, shell_s1, shell_s2, \
         num_tasks, num_basis, \
         &d_primitive_shell_pair_indices[start_index], \
@@ -6985,10 +7138,10 @@ void compute_RI_Direct_c_array(
     const std::vector<ShellTypeInfo>& shell_type_infos, 
     const std::vector<ShellPairTypeInfo>& shell_pair_type_infos, 
     const PrimitiveShell* d_primitive_shells, 
-    const real_t* d_cgto_nomalization_factors, 
+    const real_t* d_cgto_normalization_factors, 
     const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos, 
     const PrimitiveShell* d_auxiliary_primitive_shells, 
-    const real_t* d_auxiliary_cgto_nomalization_factors, 
+    const real_t* d_auxiliary_cgto_normalization_factors, 
     real_t* d_c, 
     const real_t* d_density_matrix,
     const size_t2* d_primitive_shell_pair_indices,
@@ -7054,7 +7207,7 @@ const int threads_per_block = 128;
         cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
             [=](sycl::nd_item<1> item_ct1) {
             launch_c_kernel( item_ct1, s0, s1, s2, d_c, d_density_matrix, d_primitive_shells, d_auxiliary_primitive_shells,
-            d_cgto_nomalization_factors, d_auxiliary_cgto_nomalization_factors,shell_s0, shell_s1, shell_s2,num_tasks, num_basis,
+            d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors,shell_s0, shell_s1, shell_s2,num_tasks, num_basis,
             &d_primitive_shell_pair_indices[start_index],
             &d_schwarz_upper_bound_factors[start_index],
             d_auxiliary_schwarz_upper_bound_factors,schwarz_screening_threshold,num_auxiliary_basis,d_boys_grid);
@@ -7124,7 +7277,7 @@ const int threads_per_block = 128;
 
 
         c_kernel<<<num_blocks, threads_per_block, 0, streams[stream_id++]>>>(d_c, d_density_matrix, d_primitive_shells, d_auxiliary_primitive_shells, 
-                                                                                d_cgto_nomalization_factors, d_auxiliary_cgto_nomalization_factors, 
+                                                                                d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors, 
                                                                                 shell_s0, shell_s1, shell_s2, 
                                                                                 num_tasks, num_basis, 
                                                                                 &d_primitive_shell_pair_indices[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index],
@@ -7187,8 +7340,8 @@ void submit_J_kernel(
         d_J, d_t, \
         d_primitive_shells, \
         d_auxiliary_primitive_shells, \
-        d_cgto_nomalization_factors, \
-        d_auxiliary_cgto_nomalization_factors, \
+        d_cgto_normalization_factors, \
+        d_auxiliary_cgto_normalization_factors, \
         shell_s0, shell_s1, shell_s2, \
         num_tasks, num_basis, \
         &d_primitive_shell_pair_indices[start_index], \
@@ -7203,10 +7356,10 @@ void compute_RI_Direct_J_matrix(
     const std::vector<ShellTypeInfo>& shell_type_infos, 
     const std::vector<ShellPairTypeInfo>& shell_pair_type_infos, 
     const PrimitiveShell* d_primitive_shells, 
-    const real_t* d_cgto_nomalization_factors, 
+    const real_t* d_cgto_normalization_factors, 
     const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos, 
     const PrimitiveShell* d_auxiliary_primitive_shells, 
-    const real_t* d_auxiliary_cgto_nomalization_factors, 
+    const real_t* d_auxiliary_cgto_normalization_factors, 
     real_t* d_J, 
     const real_t* d_t,
     const size_t2* d_primitive_shell_pair_indices,
@@ -7272,7 +7425,7 @@ const int threads_per_block = 128;
         cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
             [=](sycl::nd_item<1> item_ct1) {
             launch_J_kernel( item_ct1, s0, s1, s2, d_J, d_t, d_primitive_shells, d_auxiliary_primitive_shells,
-            d_cgto_nomalization_factors, d_auxiliary_cgto_nomalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
+            d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
             &d_primitive_shell_pair_indices[start_index],
             &d_schwarz_upper_bound_factors[start_index],
             d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis, d_boys_grid);
@@ -7342,7 +7495,7 @@ const int threads_per_block = 128;
         // J_kernel = compute_RI_Direct_J_kernel;
 
         J_kernel<<<num_blocks, threads_per_block, 0, streams[stream_id++]>>>(d_J, d_t, d_primitive_shells, d_auxiliary_primitive_shells, 
-                                                                                d_cgto_nomalization_factors, d_auxiliary_cgto_nomalization_factors, 
+                                                                                d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors, 
                                                                                 shell_s0, shell_s1, shell_s2, 
                                                                                 num_tasks, num_basis, 
                                                                                 &d_primitive_shell_pair_indices[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index],
@@ -7367,6 +7520,67 @@ const int threads_per_block = 128;
     }
 */
 }
+
+template<int S0, int S1, int S2>
+void submit_W_kernel(
+    sycl::queue& workq, int num_blocks, int threads_per_block,
+    real_t* d_W_diff, real_t * d_coeff_diff_iter,
+    const PrimitiveShell* d_pshell,
+    const PrimitiveShell* d_pshell_aux, const real_t* d_cgto_normalization_factors,
+    const real_t* d_auxiliary_cgto_normalization_factors,
+    ShellTypeInfo shell_s0, ShellTypeInfo shell_s1, ShellTypeInfo shell_s2,
+    int64_t num_tasks, int num_basis,
+    const size_t2* d_pair_indices,
+    const double* d_schwarz_factors,
+    const double* d_auxiliary_upper_bound_factors,
+    const double schwarz_screening_threshold,
+    int num_auxiliary_basis, 
+    int iter, const double* d_boys_grid)    
+{
+        workq.submit([&](sycl::handler& cgh){
+
+//auto d_W_diff_sycl        = d_W_diff;
+//auto d_coeff_diff_iter = &d_coefficient_matrix_diff[iter * num_basis];
+//auto d_pshell = d_primitive_shells;
+//auto d_pshell_aux = d_auxiliary_primitive_shells;
+//auto d_cgto_norm          = d_cgto_normalization_factors;
+//auto d_aux_cgto_norm      = d_auxiliary_cgto_normalization_factors;
+//auto d_pair_indices       = &d_primitive_shell_pair_indices[start_index];
+//auto d_schwarz_factors    = &d_schwarz_upper_bound_factors[start_index];
+//auto d_aux_schwarz        = d_auxiliary_schwarz_upper_bound_factors;
+//auto boys_grid            = d_boys_grid;
+        cgh.parallel_for(sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
+            [=](sycl::nd_item<1> item) {
+            launch_W_kernel<S0,S1,S2>(item,
+                 d_W_diff, d_coeff_diff_iter, d_pshell, d_pshell_aux, d_cgto_normalization_factors,
+                 d_auxiliary_cgto_normalization_factors,
+                 shell_s0, shell_s1, shell_s2,
+                 num_tasks, num_basis, d_pair_indices, d_schwarz_factors,
+                 d_auxiliary_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis,
+                 iter, d_boys_grid);
+        });
+        });
+}
+
+#define SUBMIT_W_KERNEL(A, B, C) \
+    submit_W_kernel<A, B, C>( \
+        workq, \
+        num_blocks, threads_per_block, \
+        d_W_diff, d_coeff_diff_iter, \
+        d_primitive_shells, \
+        d_auxiliary_primitive_shells, \
+        d_cgto_normalization_factors, \
+        d_auxiliary_cgto_normalization_factors, \
+        shell_s0, shell_s1, shell_s2, \
+        num_tasks, num_basis, \
+        &d_primitive_shell_pair_indices[start_index], \
+        &d_schwarz_upper_bound_factors[start_index], \
+        d_auxiliary_schwarz_upper_bound_factors, \
+        schwarz_screening_threshold, \
+        num_auxiliary_basis, iter, d_boys_grid)
+
+
+
 
 
 
@@ -7754,7 +7968,7 @@ auto d_pair_indices       = &d_primitive_shell_pair_indices[start_index];
 auto d_schwarz_factors    = &d_schwarz_upper_bound_factors[start_index];
 //auto d_aux_schwarz        = d_auxiliary_schwarz_upper_bound_factors;
 auto boys_grid            = d_boys_grid;
-
+/*
             workq.parallel_for(
                 sycl::nd_range<1>(num_blocks * threads_per_block, threads_per_block),
                 [=](sycl::nd_item<1> item) {
@@ -7766,6 +7980,35 @@ auto boys_grid            = d_boys_grid;
                     iter, boys_grid);
                 }
             );
+*/
+            if(s0==0 && s1==0 && s2==0) SUBMIT_W_KERNEL(0, 0, 0);
+            else if(s0==0 && s1==0 && s2==1) SUBMIT_W_KERNEL(0, 0, 1);
+            else if(s0==0 && s1==0 && s2==2) SUBMIT_W_KERNEL(0, 0, 2);
+            else if(s0==0 && s1==0 && s2==3) SUBMIT_W_KERNEL(0, 0, 3);
+            else if(s0==0 && s1==1 && s2==0) SUBMIT_W_KERNEL(0, 1, 0);
+            else if(s0==0 && s1==1 && s2==1) SUBMIT_W_KERNEL(0, 1, 1);
+            else if(s0==0 && s1==1 && s2==2) SUBMIT_W_KERNEL(0, 1, 2);
+            else if(s0==0 && s1==1 && s2==3) SUBMIT_W_KERNEL(0, 1, 3);
+            else if(s0==1 && s1==1 && s2==0) SUBMIT_W_KERNEL(1, 1, 0);
+            else if(s0==1 && s1==1 && s2==1) SUBMIT_W_KERNEL(1, 1, 1);
+            else if(s0==1 && s1==1 && s2==2) SUBMIT_W_KERNEL(1, 1, 2);
+            else if(s0==1 && s1==1 && s2==3) SUBMIT_W_KERNEL(1, 1, 3);
+            #if defined(COMPUTE_D_BASIS)            
+            else if(s0==0 && s1==2 && s2==0) SUBMIT_W_KERNEL(0, 2, 0);
+            else if(s0==0 && s1==2 && s2==1) SUBMIT_W_KERNEL(0, 2, 1);
+            else if(s0==0 && s1==2 && s2==2) SUBMIT_W_KERNEL(0, 2, 2);
+            else if(s0==0 && s1==2 && s2==3) SUBMIT_W_KERNEL(0, 2, 3);
+            else if(s0==1 && s1==2 && s2==0) SUBMIT_W_KERNEL(1, 2, 0);
+            else if(s0==1 && s1==2 && s2==1) SUBMIT_W_KERNEL(1, 2, 1);
+            else if(s0==1 && s1==2 && s2==2) SUBMIT_W_KERNEL(1, 2, 2);
+            else if(s0==1 && s1==2 && s2==3) SUBMIT_W_KERNEL(1, 2, 3);
+            else if(s0==2 && s1==2 && s2==0) SUBMIT_W_KERNEL(1, 2, 0);
+            else if(s0==2 && s1==2 && s2==1) SUBMIT_W_KERNEL(2, 2, 1);
+            else if(s0==2 && s1==2 && s2==2) SUBMIT_W_KERNEL(2, 2, 2);
+            else if(s0==2 && s1==2 && s2==3) SUBMIT_W_KERNEL(2, 2, 3);
+            #endif
+            else SUBMIT_W_KERNEL(3, 3, 3);
+            // W_kernel = compute_RI_Direct_W_kernel;
 
 
 /*            
@@ -9401,10 +9644,10 @@ void compute_RI_Direct_Z_matrix(
     const std::vector<ShellTypeInfo>& shell_type_infos, 
     const std::vector<ShellPairTypeInfo>& shell_pair_type_infos, 
     const PrimitiveShell* d_primitive_shells, 
-    const real_t* d_cgto_nomalization_factors, 
+    const real_t* d_cgto_normalization_factors, 
     const std::vector<ShellTypeInfo>& auxiliary_shell_type_infos, 
     const PrimitiveShell* d_auxiliary_primitive_shells, 
-    const real_t* d_auxiliary_cgto_nomalization_factors, 
+    const real_t* d_auxiliary_cgto_normalization_factors, 
     real_t* d_Z, 
     const real_t* d_C,
     const real_t* d_L_inv,
@@ -9470,7 +9713,7 @@ const int threads_per_block = 128;
         sycl::range<1> blocks(num_blocks);
         sycl::range<1> threads(threads_per_block);
 
-//        compute_RI_Direct_Z_kernel<<<num_blocks, threads_per_block, 0, streams[stream_id++]>>>(d_Z, d_C, d_L_inv, d_primitive_shells, d_auxiliary_primitive_shells, d_cgto_nomalization_factors, d_auxiliary_cgto_nomalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis, &d_primitive_shell_pair_indices[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index], &d_schwarz_upper_bound_factors[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index], d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis, iter, d_boys_grid);
+//        compute_RI_Direct_Z_kernel<<<num_blocks, threads_per_block, 0, streams[stream_id++]>>>(d_Z, d_C, d_L_inv, d_primitive_shells, d_auxiliary_primitive_shells, d_cgto_normalization_factors, d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis, &d_primitive_shell_pair_indices[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index], &d_schwarz_upper_bound_factors[shell_pair_type_infos[calcIdx_triangular_(s0, s1, shell_type_count)].start_index], d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis, iter, d_boys_grid);
         streams[stream_id].submit([&](sycl::handler& cgh){
 
             auto d_pshell = d_primitive_shells;
@@ -9481,8 +9724,8 @@ const int threads_per_block = 128;
             cgh.parallel_for(sycl::nd_range<1>(blocks * threads, threads),
                      [=](sycl::nd_item<1> item_ct1) {
                 compute_RI_Direct_Z_kernel(item_ct1,
-                    d_Z, d_C, d_L_inv, d_pshell, d_pshell_aux, d_cgto_nomalization_factors,
-                    d_auxiliary_cgto_nomalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
+                    d_Z, d_C, d_L_inv, d_pshell, d_pshell_aux, d_cgto_normalization_factors,
+                    d_auxiliary_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, num_tasks, num_basis,
                     d_pair_indices, d_schwarz_factors,
                     d_auxiliary_schwarz_upper_bound_factors, schwarz_screening_threshold, num_auxiliary_basis, iter, d_boys_grid);
             });

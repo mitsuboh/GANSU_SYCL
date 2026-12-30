@@ -8274,8 +8274,9 @@ inline void launch_J_kernel(sycl::nd_item<1> item,
 }
 
 
+template<int s0, int s1, int s2>
 inline void launch_W_kernel(sycl::nd_item<1> item,
-    int s0, int s1, int s2,
+//    int s0, int s1, int s2,
     real_t* d_W_diff, real_t* d_C_diff_vector, const PrimitiveShell* g_pshell,
     const PrimitiveShell* g_pshell_aux, const real_t* d_cgto_normalization_factors,
     const real_t* d_auxiliary_cgto_normalization_factors,
@@ -8286,7 +8287,7 @@ inline void launch_W_kernel(sycl::nd_item<1> item,
 	const double* g_auxiliary_upper_bound_factors, 
 	const double schwarz_screening_threshold, 
 	int num_auxiliary_basis, 
-    int iter,
+        int iter,
 	const double* g_boys_grid){
 
             if(s0==0 && s1==0 && s2==0) compute_RI_Direct_W_kernel_sss(item,
