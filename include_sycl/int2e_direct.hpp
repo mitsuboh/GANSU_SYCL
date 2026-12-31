@@ -379,13 +379,10 @@ void launch_get_eri_kernel_dynamic_sycl(
 }
 */
 
-
+template<eri_kernel_kind kind>
 inline void launch_eri_kernel_dynamic(
      const sycl::nd_item<1>& item,
-     int a,
-     int b,
-     int c,
-     int d,
+//     int a, int b, int c, int d,
      real_t* g_fock_matrix_replicas, 
      const PrimitiveShell* g_primitive_shells, 
      const sycl::int2* g_primitive_shell_pair_indices, 
@@ -407,14 +404,15 @@ inline void launch_eri_kernel_dynamic(
      const sycl::local_accessor<bool, 1>& s_significant_flag,
      const sycl::local_accessor<real_t, 1>& s_schwarz_upper_bound)
 {
+/*
     if (a > b) std::swap(a, b);
     if (c > d) std::swap(c, d);
     if (a > c || (a == c && b > d)) {
         std::swap(a, c);
         std::swap(b, d);
     }
-
-    if (a == 0 && b == 0 && c == 0 && d == 0) ssss2e_dynamic(item,
+*/
+    if (kind == eri_kernel_kind::ssss) ssss2e_dynamic(item,
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 
@@ -422,7 +420,7 @@ inline void launch_eri_kernel_dynamic(
                  g_density_matrix_diff_shell, g_counter, g_min_skipped_column,
                  head_bra, head_ket, num_bra, num_ket, num_fock_replicas,
                  s_ket_group_idx, s_significant_flag,s_schwarz_upper_bound);
-    else if (a == 0 && b == 0 && c == 0 && d == 1) sssp2e_dynamic(item,
+    else if (kind == eri_kernel_kind::sssp) sssp2e_dynamic(item,
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 
@@ -430,7 +428,7 @@ inline void launch_eri_kernel_dynamic(
                  g_density_matrix_diff_shell, g_counter, g_min_skipped_column,
                  head_bra, head_ket, num_bra, num_ket, num_fock_replicas,
                  s_ket_group_idx, s_significant_flag,s_schwarz_upper_bound);
-    else if (a == 0 && b == 0 && c == 1 && d == 1) sspp2e_dynamic(item, 
+    else if (kind == eri_kernel_kind::sspp) sspp2e_dynamic(item, 
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 
@@ -438,7 +436,7 @@ inline void launch_eri_kernel_dynamic(
                  g_density_matrix_diff_shell, g_counter, g_min_skipped_column,
                  head_bra, head_ket, num_bra, num_ket, num_fock_replicas,
                  s_ket_group_idx, s_significant_flag,s_schwarz_upper_bound);
-    else if (a == 0 && b == 1 && c == 0 && d == 1) spsp2e_dynamic(item, 
+    else if (kind == eri_kernel_kind::spsp) spsp2e_dynamic(item, 
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 
@@ -446,7 +444,7 @@ inline void launch_eri_kernel_dynamic(
                  g_density_matrix_diff_shell, g_counter, g_min_skipped_column,
                  head_bra, head_ket, num_bra, num_ket, num_fock_replicas,
                  s_ket_group_idx, s_significant_flag,s_schwarz_upper_bound);
-    else if (a == 0 && b == 1 && c == 1 && d == 1) sppp2e_dynamic(item, 
+    else if (kind == eri_kernel_kind::sppp) sppp2e_dynamic(item, 
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 
@@ -454,7 +452,7 @@ inline void launch_eri_kernel_dynamic(
                  g_density_matrix_diff_shell, g_counter, g_min_skipped_column,
                  head_bra, head_ket, num_bra, num_ket, num_fock_replicas,
                  s_ket_group_idx, s_significant_flag,s_schwarz_upper_bound);
-    else if (a == 1 && b == 1 && c == 1 && d == 1) pppp2e_dynamic(item, 
+    else if (kind == eri_kernel_kind::pppp) pppp2e_dynamic(item, 
                  g_fock_matrix_replicas, g_primitive_shells, g_primitive_shell_pair_indices, 
                  g_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3, 
                  schwarz_screening_threshold, g_schwarz_upper_bound_factors, num_basis, 

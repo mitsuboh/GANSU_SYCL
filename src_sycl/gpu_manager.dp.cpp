@@ -6353,6 +6353,43 @@ void makeDensityMatrixDifferenceShellPairs(
     workq.wait_and_throw();
 }
 
+template<eri_kernel_kind kind>
+sycl::event submit_eri_kernel(sycl::queue& workq,
+    const sycl::event& ev_init, int num_cuda_blocks, int num_threads_per_block,
+    real_t* d_fock_matrix_replicas,
+    const PrimitiveShell* d_primitive_shells, const sycl::int2* d_primitive_shell_pair_indices,
+    const real_t* d_cgto_normalization_factors,
+    const ShellTypeInfo shell_s0, const ShellTypeInfo shell_s1, const ShellTypeInfo shell_s2,
+    const ShellTypeInfo shell_s3,
+    const real_t schwarz_screening_threshold,
+    const real_t* d_schwarz_upper_bound_factors,
+    const int num_basis, const int num_primitive_shells, const real_t* d_boys_grid,
+    const real_t* d_density_matrix_diff, const real_t* d_density_matrix_diff_shell,
+    int* d_global_counter, int* d_min_skipped_column,
+    const size_t head_bra, const size_t head_ket, const size_t num_bra, const size_t num_ket,
+    const int num_fock_replicas)
+{
+    return workq.submit([&](sycl::handler& cgh) {
+        cgh.depends_on(ev_init);
+        sycl::local_accessor<int, 1> s_ket_group_idx(sycl::range<1>(1), cgh);
+        sycl::local_accessor<bool, 1> s_significant_flag(sycl::range<1>(1), cgh);
+        sycl::local_accessor<real_t, 1> s_schwarz_upper_bound(sycl::range<1>(1), cgh);
+
+        cgh.parallel_for(sycl::nd_range<1>( num_cuda_blocks * num_threads_per_block, num_threads_per_block),
+            [=](sycl::nd_item<1> item) {
+                launch_eri_kernel_dynamic<kind>(item,
+                    d_fock_matrix_replicas, d_primitive_shells, d_primitive_shell_pair_indices,
+                    d_cgto_normalization_factors, shell_s0, shell_s1, shell_s2, shell_s3,
+                    schwarz_screening_threshold, d_schwarz_upper_bound_factors,
+                    num_basis, num_primitive_shells, d_boys_grid, d_density_matrix_diff,
+                    d_density_matrix_diff_shell, d_global_counter, d_min_skipped_column,
+                    head_bra, head_ket, num_bra, num_ket, num_fock_replicas, s_ket_group_idx,
+                    s_significant_flag, s_schwarz_upper_bound
+                );
+            });
+    });
+}
+
 void computeFockMatrix_Direct_RHF(
     const real_t *d_density_matrix, real_t *d_density_matrix_diff,
     real_t *d_density_matrix_diff_shell,
@@ -6454,56 +6491,56 @@ void computeFockMatrix_Direct_RHF(
 
             });
 
-            if (!((s0==0 && s1==0 && s2==0 && s3==0) || (s0==0 && s1==0 && s2==0 && s3==1)
-               || (s0==0 && s1==0 && s2==1 && s3==1) || (s0==0 && s1==1 && s2==0 && s3==1)
-               || (s0==0 && s1==1 && s2==1 && s3==1) || (s0==1 && s1==1 && s2==1 && s3==1)))
-                {
-                    std::cerr << "Invalid shell type: " << s0 << "," << s1 << "," << s2 << "," << s3 << "\n";
-                    std::exit(1);
+            auto kind = select_eri_kernel(s0, s1, s2, s3);
+            auto d_global_counter = d_global_counters[kernel_idx];
+            auto d_min_skipped_column = d_min_skipped_columns[kernel_idx];
+            sycl::event ev_kernel;
+
+#define SUBMIT_ERI(KIND)                                      \
+    submit_eri_kernel<eri_kernel_kind::KIND>(                  \
+        main_q, ev_init,                                      \
+        num_cuda_blocks, num_threads_per_block,                \
+        d_fock_matrix_replicas,                               \
+        d_primitive_shells,                                   \
+        d_primitive_shell_pair_indices,                       \
+        d_cgto_normalization_factors,                         \
+        shell_s0, shell_s1, shell_s2, shell_s3,                \
+        schwarz_screening_threshold,                          \
+        d_schwarz_upper_bound_factors,                        \
+        num_basis, num_primitive_shells,                       \
+        d_boys_grid,                                          \
+        d_density_matrix_diff,                                \
+        d_density_matrix_diff_shell,                          \
+        d_global_counter,                                     \
+        d_min_skipped_column,                                 \
+        head_bra, head_ket,                                   \
+        num_bra, num_ket,                                     \
+        num_fock_replicas)
+
+            switch (kind){
+            case eri_kernel_kind::ssss:
+                ev_kernel = SUBMIT_ERI(ssss);
+               break;
+            case eri_kernel_kind::sssp:
+                ev_kernel = SUBMIT_ERI(sssp);
+               break;
+            case eri_kernel_kind::sspp:
+                ev_kernel = SUBMIT_ERI(sspp);
+               break;
+            case eri_kernel_kind::spsp:
+                ev_kernel = SUBMIT_ERI(spsp);
+               break;
+            case eri_kernel_kind::sppp:
+                ev_kernel = SUBMIT_ERI(sppp);
+               break;
+            case eri_kernel_kind::pppp:
+                ev_kernel = SUBMIT_ERI(pppp);
+               break;
             }
 
-//            int* d_global_counter = d_global_counters[kernel_idx];
-//            int* d_min_skipped_column = d_min_skipped_columns[kernel_idx];
-
-            sycl::event ev_kernel =
-                main_q.submit([&](sycl::handler& cgh) {
-                    auto d_global_counter = d_global_counters[kernel_idx];
-                    auto d_min_skipped_column = d_min_skipped_columns[kernel_idx];
-                    cgh.depends_on(ev_init);
-
-                    sycl::local_accessor<int, 1> s_ket_group_idx(sycl::range<1>(1), cgh);
-                    sycl::local_accessor<bool, 1> s_significant_flag(sycl::range<1>(1), cgh);
-                    sycl::local_accessor<real_t, 1> s_schwarz_upper_bound(sycl::range<1>(1), cgh);
-
-                    cgh.parallel_for(
-                        sycl::nd_range<1>(num_cuda_blocks * num_threads_per_block, num_threads_per_block),
-                        [=] (sycl::nd_item<1> item) {
-                        launch_eri_kernel_dynamic(item,
-                        s0, s1, s2, s3,
-                        d_fock_matrix_replicas,
-                        d_primitive_shells,
-                        d_primitive_shell_pair_indices,
-                        d_cgto_normalization_factors,
-                        shell_s0, shell_s1, shell_s2, shell_s3,
-                        schwarz_screening_threshold,
-                        d_schwarz_upper_bound_factors,
-                        num_basis,
-num_primitive_shells, 
-                        d_boys_grid,
-                        d_density_matrix_diff,
-d_density_matrix_diff_shell,
-                        d_global_counter,
-                        d_min_skipped_column,
-                        head_bra, head_ket,
-                        num_bra, num_ket,
-                        num_fock_replicas,
-                        s_ket_group_idx,
-                        s_significant_flag,
-                        s_schwarz_upper_bound);
-                    });
-               });
-
+#undef SUBMIT_ERI
             kernel_events.push_back(ev_kernel);
+
         }
         else {
 
